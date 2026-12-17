@@ -1,0 +1,5 @@
+minimum_line_coverage = 90.0
+report = "target/llvm-cov.json"
+source = "src"
+test_args = ["test", "--locked", "--offline", "--message-format=json"]
+exclude = []

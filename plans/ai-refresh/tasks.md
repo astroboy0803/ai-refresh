@@ -1,9 +1,9 @@
 # ai-refresh 執行任務清單
 
-> 僅追蹤未完成待辦；P0–P3（治理文件、核心離線實作含 Claude 內建 `/restart` 優先與代理對話 ID 呼叫者比對、54 通過／0 失敗／2 ignored、隔離 `tmux` 與 `iTerm2` 顯式實測通過、12/12 正式檔逐檔 ≥ 90% Coverage Gate 最低 91.74%、`rustfmt` 與 release build 通過、最終 Release 唯讀盤點 21 實例、`codex`/`agy` 兩輪真實隨機碼明確 ID 續接驗收與測試終端清理、全套文件同步與 `specs/index.md` SHA-256 定稿）均已完成並移除，歷史由 Git 追溯。
+> 僅追蹤未完成待辦；P0–P3 與 **`v0.2.0` 發行版**（65 通過／0 失敗／2 忽略、13/13 正式檔逐檔 ≥ 90% Coverage Gate 最低 91.16%〔納入 `src/engine/scan.rs`〕、`rustfmt` 與 release build 通過、macOS 唯讀盤點效能實測〔原 shell 24.794s／12 列 → 1.030s／32 列；另次 JSON 6.024s、30 `tmux` 前景逐項吻合 + 2 直連、21/32 項身分未完整確認僅供盤點不可重啟〕、全套文件與 `specs/index.md` 13 檔 SHA-256 定稿）均已完成並移除，歷史由 Git 追溯。
 > 實作與驗證一律遵守 [AGENTS.md](../../AGENTS.md) 與 [SDD 規範](../../standards/sdd/standard.md)。
 
-## 當前階段：殘餘限制追蹤與 P4（P0–P3 已定稿；`claude` 真實重啟受本機路由限制未驗、無真實升級、尚未執行 Linux 或遠端 CI）
+## 當前階段：殘餘限制追蹤與 P4（`v0.2.0` 發行版文件已定稿；本次未執行真實重啟及更新、尚未執行 Linux 或遠端 CI）
 
 ### 殘餘限制與待評估項目（實機動作須使用者明示授權）
 - [ ] 在本機路由恢復連線且獲使用者明示授權後，補測真實 `claude` CLI 對話續接與官方 `/restart` 實機行為（本次真實 `claude` TUI 信任後退出，`-p` 模式遇本機路由 `ECONNREFUSED` 未取得回覆）

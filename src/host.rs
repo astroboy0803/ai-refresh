@@ -17,7 +17,7 @@ pub trait CommandRunner: Send + Sync {
 pub struct SystemRunner;
 impl CommandRunner for SystemRunner {
     fn run(&self, p: &str, a: &[String]) -> io::Result<Output> {
-        Command::new(p).args(a).output()
+        crate::tools::read_output(Command::new(p).args(a))
     }
 }
 pub trait TerminalHost: Send + Sync {
@@ -36,6 +36,9 @@ pub trait TerminalHost: Send + Sync {
     }
     fn kind(&self) -> HostKind;
     fn list(&self) -> io::Result<Vec<DiscoveredInstance>>;
+    fn scan(&self, _: &Round) -> io::Result<Vec<DiscoveredInstance>> {
+        self.list()
+    }
     fn lookup(&self, _: &str) -> io::Result<Vec<DiscoveredInstance>> {
         self.list()
     }
@@ -49,6 +52,7 @@ pub trait ProcessInspector: Send + Sync {
 }
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
+    pub tool_hint: Option<ToolKind>,
     pub binding: PidBinding,
     pub foreground: bool,
     pub pid: u32,
@@ -123,10 +127,14 @@ impl CallerContext {
                 }
             }
         }
+        Self::with_pids(pids)
+    }
+    fn with_pids(pids: std::collections::BTreeSet<u32>) -> Self {
         let tty = unsafe {
             let fd = if libc::isatty(0) == 1 { 0 } else { 2 };
-            let p = libc::ttyname(fd);
-            if p.is_null() {
+            let mut buf = [0; 1024];
+            let p = buf.as_mut_ptr();
+            if libc::ttyname_r(fd, p, buf.len()) != 0 {
                 None
             } else {
                 Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
@@ -183,6 +191,24 @@ pub fn sanitize(s: &str) -> String {
 pub struct TmuxHost {
     pub runner: Box<dyn CommandRunner>,
 }
+impl TmuxHost {
+    fn terminals(&self) -> io::Result<String> {
+        let output = self.runner.run(
+            "tmux",
+            &[
+                "list-panes".into(),
+                "-a".into(),
+                "-F".into(),
+                "#{pane_id}\t#{pane_tty}\t#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}".into(),
+            ],
+        )?;
+        if !output.status.success() {
+            return Err(io::Error::other("tmux unavailable"));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(text.to_string())
+    }
+}
 impl TerminalHost for TmuxHost {
     fn kind(&self) -> HostKind {
         HostKind::Tmux
@@ -190,20 +216,11 @@ impl TerminalHost for TmuxHost {
     fn list(&self) -> io::Result<Vec<DiscoveredInstance>> {
         self.lookup("")
     }
+    fn scan(&self, round: &Round) -> io::Result<Vec<DiscoveredInstance>> {
+        round.scan(self.kind(), &self.terminals()?, self.runner.as_ref())
+    }
     fn lookup(&self, id: &str) -> io::Result<Vec<DiscoveredInstance>> {
-        let output = self.runner.run(
-            "tmux",
-            &[
-                "list-panes".into(),
-                "-a".into(),
-                "-F".into(),
-                "#{pane_id}\t#{pane_tty}\t#{pane_pid}".into(),
-            ],
-        )?;
-        if !output.status.success() {
-            return Err(io::Error::other("tmux unavailable"));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = self.terminals()?;
         let selected = text
             .lines()
             .filter(|row| id.is_empty() || row.split('\t').next() == Some(id))
@@ -311,7 +328,7 @@ fn inventory(
     let mut out = vec![];
     for line in text.lines() {
         let fields: Vec<_> = line.split('\t').collect();
-        let [id, tty, root] = fields.as_slice() else {
+        let [id, tty, root, ..] = fields.as_slice() else {
             continue;
         };
         let Ok(root) = root.parse::<u32>() else {
@@ -335,7 +352,7 @@ fn inventory(
         let mut candidates = rows
             .iter()
             .filter(|p| p.tty == *tty && p.foreground && p.pid > 0)
-            .filter_map(|p| Some((p, tool_name(p)?)));
+            .filter_map(|p| Some((p, tool_name(p).or(p.tool_hint)?)));
         let Some((p, tool)) = candidates.next() else {
             continue;
         };
@@ -354,6 +371,7 @@ fn inventory(
             continue;
         }
         out.push(DiscoveredInstance {
+            location: fields.get(3).map(|s| sanitize(s)),
             binding: p.binding.clone(),
             host,
             target_id: id.to_string(),
@@ -420,6 +438,19 @@ impl Iterm2Host {
         Ok(String::from_utf8_lossy(&o.stdout).into())
     }
 }
+impl Iterm2Host {
+    fn terminals(&self) -> io::Result<String> {
+        if !self.runner.supports_iterm() {
+            return Ok(String::new());
+        }
+        let rows = self.query("")?;
+        if rows.trim().is_empty() {
+            return Err(io::Error::other("iTerm2 not running or no sessions"));
+        }
+        let text = rows;
+        Ok(text.to_string())
+    }
+}
 impl TerminalHost for Iterm2Host {
     fn kind(&self) -> HostKind {
         HostKind::Iterm2
@@ -427,15 +458,11 @@ impl TerminalHost for Iterm2Host {
     fn list(&self) -> io::Result<Vec<DiscoveredInstance>> {
         self.lookup("")
     }
+    fn scan(&self, round: &Round) -> io::Result<Vec<DiscoveredInstance>> {
+        round.scan(self.kind(), &self.terminals()?, self.runner.as_ref())
+    }
     fn lookup(&self, id: &str) -> io::Result<Vec<DiscoveredInstance>> {
-        if !self.runner.supports_iterm() {
-            return Ok(vec![]);
-        }
-        let rows = self.query("")?;
-        if rows.trim().is_empty() {
-            return Err(io::Error::other("iTerm2 not running or no sessions"));
-        }
-        let text = rows;
+        let text = self.terminals()?;
         let selected = text
             .lines()
             .filter(|row| id.is_empty() || row.split('\t').next() == Some(id))
@@ -483,3 +510,80 @@ impl TerminalHost for Iterm2Host {
 }
 #[cfg(test)]
 mod test;
+
+#[derive(Default)]
+pub struct Round {
+    #[cfg(any(test, target_os = "macos"))]
+    ps: std::sync::OnceLock<io::Result<String>>,
+}
+impl Round {
+    fn scan(
+        &self,
+        kind: HostKind,
+        text: &str,
+        runner: &dyn CommandRunner,
+    ) -> io::Result<Vec<DiscoveredInstance>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_inventory(kind, text, runner, process::mac_image)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            inventory(
+                kind,
+                text,
+                &ProcInspector::system(),
+                &CallerContext::from_runner(runner),
+            )
+        }
+    }
+    #[cfg(any(test, target_os = "macos"))]
+    fn mac_inventory(
+        &self,
+        kind: HostKind,
+        text: &str,
+        runner: &dyn CommandRunner,
+        image: impl Fn(u32) -> Option<process::MacImage>,
+    ) -> io::Result<Vec<DiscoveredInstance>> {
+        let ps = self
+            .ps
+            .get_or_init(|| {
+                let o = runner.run(
+                    "/bin/ps",
+                    &["-axwwo", "pid=,ppid=,pgid=,tpgid=,tty=,stat=,comm="].map(String::from),
+                )?;
+                if !o.status.success() {
+                    return Err(io::Error::other("ps failed"));
+                }
+                Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+            })
+            .as_ref()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let parents: std::collections::HashMap<u32, u32> = ps
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+            })
+            .collect();
+        let mut pids = std::collections::BTreeSet::new();
+        let mut pid = std::process::id();
+        while pid > 1 && pids.insert(pid) {
+            pid = parents.get(&pid).copied().unwrap_or(0)
+        }
+        let ttys = text.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+        let rows = process::mac_rows(ps, &ttys, image, runner, false);
+        inventory(kind, text, &Table(rows), &CallerContext::with_pids(pids))
+    }
+}
+#[cfg(any(test, target_os = "macos"))]
+struct Table(Vec<ProcessInfo>);
+#[cfg(any(test, target_os = "macos"))]
+impl ProcessInspector for Table {
+    fn inspect_tty(&self, tty: &str) -> io::Result<Vec<ProcessInfo>> {
+        Ok(self.0.iter().filter(|r| r.tty == tty).cloned().collect())
+    }
+    fn is_alive(&self, pid: u32) -> bool {
+        self.0.iter().any(|r| r.pid == pid)
+    }
+}

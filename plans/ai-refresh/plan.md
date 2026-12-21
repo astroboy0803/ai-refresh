@@ -23,16 +23,18 @@
 ### 1. CLI 介面契約
 
 ```text
-ai-refresh [codex|claude|agy] [--protect-pane %NUMBER] [--status] [--dry-run] [--wait] [--wait-timeout <secs>] [--format text|json]
+ai-refresh [codex|claude|agy] [--protect-pane %NUMBER] [--status [--timeout <secs>]] [--dry-run] [--reload] [--wait] [--wait-timeout <secs>] [--format text|json] [--verbose | --quiet]
 ```
 
 - **目標工具選填**：未指定工具時處理 `codex`、`claude`、`agy` 三種工具；指定單一工具時僅處理該工具。
 - **運作模式**：
   - 預設：盤點目前實例 → 僅針對有安全可重啟候選的工具執行更新 → 對「確定閒置、版本已變更、具備明確對話 ID 與 `cwd`、具可驗證互動父 shell 擁有權、且非呼叫者」的實例執行原位重啟、驗證與必要復原。
-  - `--status`：純唯讀盤點模式。**不取寫入鎖、不執行更新、不傳送任何鍵盤輸入、不觸碰任何行程**。
-  - `--dry-run`：非破壞性預演模式。顯示各實例預計處置（`WouldRestart` 或略過原因），**不取寫入鎖、不執行更新、不傳送任何輸入**。
-  - `--wait`：搭配正式更新流程使用。若目標實例為 `Busy`，於 `--wait-timeout`（預設 `300` 秒，範圍 `1..=3600`）內以每 2 秒輪詢等待其轉為 `Idle`，轉為 `Idle` 後再進入更新與二次複核重啟；逾時仍忙碌則標記 `WaitTimeout` 安全略過。**`AwaitingApproval` 與 `Unknown` 絕不等待也不觸碰**。
-  - `--status` 與 `--dry-run`、`--wait`、`--wait-timeout` 互斥；`--dry-run` 與 `--wait`、`--wait-timeout` 互斥；`--wait-timeout` 必須搭配 `--wait`（衝突或越界回傳結束碼 `2`）。
+  - `--status`：純唯讀盤點模式。**不取寫入鎖、不執行更新、不傳送任何鍵盤輸入、不觸碰任何行程**；v0.2.0 預設 30 秒總盤點逾時（可由 `--timeout <secs>` 指定），逾時保留部分結果並安全跳過未確認節點。
+  - `--dry-run`：非破壞性預演模式。顯示各實例預計處置（`WouldRestart` 或略過原因），**不取寫入鎖、不執行更新、不傳送任何輸入**；支援 `--dry-run --reload`。
+  - `--reload`（v0.2.0）：主動同版原位重啟續接模式，**不執行任何工具或套件升級**；保留全部安全閘門（呼叫者保護、明確 ID、草稿、忙碌、二次複核），**無法保證帳號切換成功，禁止自動跨帳號送出提示**。
+  - `--verbose`／`--quiet`（v0.2.0）：預設 `--format text` 以台灣繁體中文表格顯示 `tmux session:window.pane`、實際與安裝版本、狀態與摘要耗時；互動 TTY `stderr` 立即顯示階段與經過秒數、每秒刷新、退出清除；`--verbose` 顯示診斷、`--quiet` 只顯示結果且關閉進度列；`--format json` 不受污染且維持既有格式相容。
+  - `--wait`：搭配正式更新或 `--reload` 使用。若目標實例為 `Busy`，於 `--wait-timeout`（預設 `300` 秒，範圍 `1..=3600`）內以每 2 秒輪詢等待其轉為 `Idle`，轉為 `Idle` 後再進入更新（或同版續接）與二次複核重啟；逾時仍忙碌則標記 `WaitTimeout` 安全略過。**`AwaitingApproval` 與 `Unknown` 絕不等待也不觸碰**。
+  - 衝突規則：`--status` 與 `--dry-run`、`--reload`、`--wait`、`--wait-timeout` 互斥；`--dry-run` 與 `--wait`、`--wait-timeout` 互斥（允許 `--dry-run --reload`）；`--verbose` 與 `--quiet` 互斥；`--timeout` 僅限 `--status`；`--wait-timeout` 必須搭配 `--wait`（衝突或越界回傳結束碼 `2`）。
 
 ### 2. 安全防呆硬規則（不可妥協）
 
@@ -86,4 +88,5 @@ ai-refresh [codex|claude|agy] [--protect-pane %NUMBER] [--status] [--dry-run] [-
 | **P1：核心模組離線實作與單元／整合測試** | 完成全部 `src/` 模組實作（含 Claude 內建 `/restart` 優先與代理對話 ID 呼叫者比對）、`.github/workflows/ci.yml` 與 54 離線測試 | **已完成**（54 通過、0 失敗、2 ignored、`cargo fmt --all -- --check` 通過、release build 通過；尚未於 Linux 或遠端 CI 實跑） |
 | **P2：Coverage Gate 驗收與 SHA-256 索引定稿** | 執行 `coverage-run` + `coverage-gate` 驗證 12/12 正式檔逐檔達標（最低 91.74%），定稿 `specs/index.md` | **已完成** |
 | **P3：macOS 唯讀盤點、隔離實機與增量兩輪記憶驗收（須明示授權）** | 完成最終 Release 唯讀盤點（21 實例）、隔離 `tmux`/`iTerm2` 顯式驗收與 `codex`/`agy` 兩輪真實隨機碼明確 ID 續接（無真實升級、測試終端與暫存已清理） | **已完成**（`claude` 因真實 TUI 信任後退出及 `-p` 本機路由 `ECONNREFUSED` 未驗證真實重啟；`iTerm2` 曾一次安全跳過後通過、原因未重現） |
+| **`v0.2.0` 發行版** | macOS 盤點效能改善（共用每輪 `ps` 快照、只查目標程序、限制並行、正式操作前重新查證）、`src/engine/scan.rs`、macOS 舊執行檔補列未確認候選（禁僅靠名稱重啟）、窄窗保守判定、互動 `stderr` 進度列、`--status --timeout`（預設 30s）、預設繁中表格／`--verbose`/`--quiet`/JSON 相容、`--reload` 與 `--dry-run --reload` | **已核准發布 `v0.2.0`**（65 通過／0 失敗／2 忽略、13/13 覆蓋率最低 **91.16%**、`fmt` 與 release 通過；原 shell 盤點 **24.794s／12 列 → 1.030s／32 列**，另次 JSON 實測 **6.024s** 含 30 `tmux` 前景逐項吻合 + 2 直連、21/32 項身分未完整確認只供盤點不可重啟；樣本不同不保證秒數；未執行真實重啟及更新、未跑 Linux 或遠端 CI） |
 | **P4：Linux 與遠端 CI 實機驗收（須明示授權）** | 於 Linux 實機驗證 `/proc` 與 `tmux`，並驗證遠端 GitHub Actions CI（Linux／macOS 矩陣與 tag 打包） | **待執行（未跑 Linux 或遠端 CI）** |

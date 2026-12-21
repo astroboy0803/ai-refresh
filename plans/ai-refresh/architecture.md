@@ -7,7 +7,7 @@
 ```mermaid
 flowchart TD
     Caller["使用者 / AI Agent (CLI)"] --> CLI["src/cli.rs (參數解析 / 輸出格式 / 語意結束碼)"]
-    CLI --> Engine["src/engine.rs + update.rs (交易編排 / 按需更新 / 二次複核 / 驗證與復原)"]
+    CLI --> Engine["src/engine.rs + scan.rs + update.rs (交易編排 / 並行盤點 / 按需更新 / 二次複核 / 驗證與復原)"]
     Engine --> Tools["src/tools.rs (FileLock 單實例鎖 / write_atomic_0600)"]
     Engine --> Host["src/host.rs + process.rs (TmuxHost / Iterm2Host / ProcInspector / CallerContext)"]
     Engine --> Tool["src/tool.rs (Adapter: 狀態分類 / 白名單參數 / 明確續接命令)"]
@@ -25,7 +25,7 @@ flowchart TD
 | `model` | `src/model.rs` | [specs/model/spec.md](../../specs/model/spec.md) | 定義 `ToolKind`、`HostKind`、`RunMode`、`SessionState`、`SkipReason`、`InstanceAction`、`DiscoveredInstance`、`ToolVersionSummary`、`InstanceOutcome`、`ReportCounts`、`RefreshReport`、`RefreshRequest` |
 | `host` | `src/host.rs`、`src/host/process.rs` | [specs/host/spec.md](../../specs/host/spec.md) | 實作 `CommandRunner`、`TerminalHost`（`TmuxHost`、`Iterm2Host`）、`ProcessInspector`（`ProcInspector`）、`CallerContext`、`shell_escape_posix`、`sanitize`；涵蓋 `tmux` 綁定與廣播檢查、`iTerm2` AppleScript 原子 TTY 核對與內嵌 `tmux` 去重、macOS `ps`+`sysctl(KERN_PROCARGS2)`+`proc_pidpath`+`lsof` 與 Linux `/proc` 解析 |
 | `tool` | `src/tool.rs` | [specs/tool/spec.md](../../specs/tool/spec.md) | 實作 `ToolAdapter` 與統一 `Adapter(ToolKind)`；負責 fail-closed 狀態分類、嚴格白名單參數解析、明確對話 ID 驗證、安全續接命令重建、`/exit` 退出序列與致命續接錯誤偵測 |
-| `engine` | `src/engine.rs`、`src/engine/update.rs` | [specs/engine/spec.md](../../specs/engine/spec.md) | 實作 `RefreshEngine`、`UpdateExecutor`（`SystemUpdateExecutor`）、`Clock` 與內部 `Transaction`；負責 `AI_REFRESH_LOCK` 單實例鎖、按需更新、父 shell 擁有權驗證、`--wait` 輪詢、二次複核、優雅退出、四項重啟驗證與單次舊版復原 |
+| `engine` | `src/engine.rs`、`src/engine/scan.rs`、`src/engine/update.rs` | [specs/engine/spec.md](../../specs/engine/spec.md) | 實作 `RefreshEngine`、受控並行唯讀盤點與總逾時（`scan.rs`）、`UpdateExecutor`（`SystemUpdateExecutor`）、`Clock` 與內部 `Transaction`；負責 `AI_REFRESH_LOCK` 單實例鎖、按需更新與 `--reload` 同版續接、父 shell 擁有權驗證、`--wait` 輪詢、二次複核、優雅退出、四項重啟驗證與單次舊版復原 |
 | `cli` | `src/cli.rs`、`src/lib.rs`、`src/main.rs` | [specs/cli/spec.md](../../specs/cli/spec.md) | `clap` 參數解析與互斥驗證、`run`/`run_with`/`run_with_args`、`text`/`json` 格式化輸出與語意結束碼映射 |
 | `tools` | `src/tools.rs` | [file_lock](../../specs/tools/file_lock/spec.md)、[atomic_file](../../specs/tools/atomic_file/spec.md) | 集中提供 POSIX `flock` `FileLock` 與 `write_atomic_0600` |
 | `bin` | `src/bin/coverage-run.rs`、`src/bin/coverage-gate.rs` | [coverage-run](../../specs/bin/coverage-run/spec.md)、[coverage-gate](../../specs/bin/coverage-gate/spec.md) | 依 `config/coverage.toml` 執行離線覆蓋率收集與逐檔 90% Line Coverage Gate |

@@ -54,7 +54,7 @@ pub(super) fn plan(t: ToolKind, stable: &str, real: &str) -> io::Result<(String,
     Ok((stable.into(), vec!["update".into()]))
 }
 fn probe(bin: &str) -> io::Result<String> {
-    let o = Command::new(bin).arg("--version").output()?;
+    let o = crate::tools::read_output(Command::new(bin).arg("--version"))?;
     if !o.status.success() {
         return Err(invalid());
     }

@@ -190,6 +190,40 @@
 - 情境 4：驗證失敗後**絕不二次送出 `/exit`**、不 `SIGKILL`、不關閉 pane，回報 `FailedVerification`（結束碼 `12`）與 `manual_recovery_command`。
 - 情境 5：`Codex` 與 `Agy` 維持既有 `/exit` + 明確 ID 策略，絕不送出 `/restart`。
 
+### E2E-T07（顯式／`v0.2.0` 發行版驗收）：macOS 盤點效能、互動進度、總逾時、繁中表格與 `--reload` 同版續接
+
+對應規格：[specs/cli/spec.md](../../cli/spec.md) `CLI-01`、`CLI-02`、`CLI-03`、[specs/engine/spec.md](../../engine/spec.md) `ENG-01`、`ENG-08`、[specs/host/spec.md](../../host/spec.md) `HST-01`、`HST-03`
+
+測試目標：
+
+於 macOS 本機試用環境驗證 v0.2.0 核心體驗與效能改進：
+1. 盤點總耗時由基線 `23.565s` 顯著改善至目標 `1–3s` 區間（以實測為準）；
+2. 互動文字模式 `stderr` 立即顯示階段與經過秒數、阻塞時每秒刷新、退出清除，且 `--format json` 與 `--quiet` 零污染；
+3. `--status --timeout 30` 逾時時保留部分結果、跳過未確認節點；
+4. 預設繁中表格正確呈現 `tmux session:window.pane`、實際／安裝版本、狀態與摘要耗時，支援 `--verbose`/`--quiet` 且不破壞既有 JSON 格式；
+5. macOS 舊執行檔已被替換時，盤點可從可信前景行程與 TTY 資料補列未確認候選（修正 `pane_current_command` 為三套工具 31 個但 `--status` 僅列 10 個之漏列問題），且嚴格禁止僅靠名稱放行重啟；
+6. 窄窗寬度下維持保守狀態判定（折行／截斷判 `Unknown`）且進度列不殘留；
+7. `--dry-run --reload` 與隔離終端 `--reload` 同版原位續接通過且零工具升級、保留全部安全閘門、零自動跨帳號送出提示。
+
+#### Given
+
+- 使用者當次明示授權執行 v0.2.0 本機唯讀盤點效能計時與隔離終端 `--reload` 驗收；嚴禁觸碰使用者真實日常對話、嚴禁升級工具、嚴禁操作 Homebrew。
+
+#### When
+
+1. 於本機環境執行 `ai-refresh --status`（分別測試互動 TTY 預設表格、`--verbose`、`--quiet`、`--format json` 與 `--status --timeout <secs>`）並量測盤點耗時。
+2. 於本機環境執行唯讀 `ai-refresh --dry-run --reload` 確認同版預演結果與安全略過原因。
+3. 於隔離 `tmux` socket 啟動與磁碟同版（如 `1.0.0 == 1.0.0`）之合成工具實例，執行 `--reload` 與 `--dry-run --reload`，同時核對呼叫者排除、無明確 ID、草稿、忙碌與二次複核行為。
+
+#### Then
+
+- **效能實測**：記錄實際 macOS 盤點耗時（對照基線 `23.565s` 與目標 `1–3s`，以實測數字為準）。
+- **互動進度與輸出**：TTY `stderr` 即時顯示階段與秒數並於結束清除；`--format json` 輸出單一合法且向後相容 JSON；繁中表格含 `session:window.pane`、實際／安裝版本、狀態與摘要耗時。
+- **未確認候選與安全防呆**：對照 `tmux` `pane_current_command` 總數與 `--status` 清單，確認舊執行檔被替換之實例可由可信前景行程與 TTY 補列為未確認候選，且於 `--dry-run`／`--reload` 一律保守略過（`Skipped(Unsupported)`，不可僅靠名稱重啟）。
+- **窄窗與總逾時**：窄窗折行／截斷維持保守 `Unknown` 且進度列清除乾淨；`--status --timeout` 逾時時保留部分結果並安全跳過未確認節點。
+- **`--reload` 隔離驗收**：同版實例完成原位續接驗證（`RestartedVerified`），更新器呼叫次數為 `0`（零升級），呼叫者／無 ID／草稿／忙碌／待授權全數安全略過，絕無自動跨帳號送出提示。
+- **清理與資料保護**：隔離終端與暫存目錄完整清理，回報僅留存去識別化指標，不記錄私人識別資訊。
+
 ## 測試實作
 
 ### 合成資料與輔助程式
@@ -218,3 +252,4 @@
 | E2E-T04 | `tests/isolated.rs`／`isolated_terminals`、`isolated_iterm`（**2026-12-17 定稿通過**：真實隔離 `tmux` 與 `iTerm2` 皆通過三工具替身原位重啟驗證；隔離 `tmux` 另通過 `Claude` 內建 `/restart` 替身〔`native`、`native-conflict`〕、等待、草稿、授權、失敗自動復原、直接 pane 排除自身、脫離終端機拒絕正式更新與指定有效 `--protect-pane` 排除。**限制**：`iTerm2` 曾出現一次安全跳過後重跑通過，原因未重現；未指定 ID、更新失敗、已升級舊程序追齊由離線整合測試覆蓋） | 整合 | 顯式 | `/private/tmp` 隔離 `TempDir`、`tests/fixtures/terminal.rs` 合成替身執行檔、獨立 `tmux -S` socket、單一隔離 `iTerm2` 視窗與隔離 `AI_REFRESH_LOCK` | `RefreshEngine::with_dependencies`（真實 `TmuxHost`／`Iterm2Host` 限域包裝、`ProcInspector::system()`、受控 `UpdateExecutor`） | 斷言隔離終端機下之狀態分類、原位續接驗證（`RestartedVerified`）、安全略過（`Caller`／`NotIdle`）、單次復原（`RecoveredToPreviousVersion`）與零影響真實對話 | `Lab::drop` 自動執行 `tmux kill-server`、關閉單一測試 `iTerm2` session 並刪除 `TempDir` |
 | E2E-T05 | 真實專用對話增量驗收（**2026-12-17 定稿，禁止升級**：`codex` 與 `agy` 各完成兩輪真實隨機碼明確 ID 續接通過〔`codex` 首輪另靠測試紀錄額外核對〕，保留歷史、無真實升級、測試終端與暫存已清理；**`claude` 受限未驗證真實重啟**：真實 `claude` TUI 於信任確認後退出，`-p` 模式因本機路由 `ECONNREFUSED` 未取得回覆） | 整合（命令列／專用隔離終端實機） | 顯式 | 專用隔離 `tmux -S` socket、空白 `TempDir`、隔離 `AI_REFRESH_LOCK`、合成無敏感隨機碼；嚴禁升級與嚴禁觸碰日常對話 | `codex`／`agy` 兩輪真實隨機碼明確 ID 原位續接、`claude` 真實 TUI／`-p` 探測與最終 Release 盤點 | 核對 `codex`/`agy` 跨重啟記憶一致與磁碟版本零變動，如實記錄 `claude` 本機路由受限未驗 | 測試終端與暫存目錄已清理，保留對話歷史，零影響真實日常對話 |
 | E2E-T06 | `tests/isolated.rs`／`isolated_terminals`（`native`、`native-conflict`）與 `src/engine/test.rs`／`engine::test::claude_native_is_single_shot`（**2026-12-17 離線與隔離 `tmux` 替身通過**：無 `argv` ID 時靠 PID 證據以 `/restart` 成功續接驗證；錯誤 ID 只送出一次 `/restart` 且不補送 `/exit`；**真實 `claude` CLI 因 TUI 信任後退出及 `-p` 本機路由 `ECONNREFUSED` 未驗證真實 `/restart`**） | 整合／單元 | 顯式／預設 | 隔離 `tmux` socket 與合成 `Claude` 替身（含官方 footer `/restart`、無 `argv` ID PID 證據與錯誤 ID 衝突情境） | `RefreshEngine::with_dependencies` | 斷言優先 `/restart`、禁止從版本／一般文字猜測、無 `argv` ID 依 PID 證據成功、錯誤 ID 單發不二次退出、`Codex`/`Agy` 維持既有策略 | `Lab::drop` 自動銷毀隔離 `tmux` server 與 `TempDir` |
+| E2E-T07 | `src/cli/test.rs`、`src/engine/test.rs`、`src/host/test.rs` 與 macOS 本機唯讀效能實測（**2026-12-21 `v0.2.0` 發行版定稿**）：離線 65 通過／0 失敗／2 忽略、13/13 正式檔覆蓋率最低 **91.16%**、`fmt` 與 release build 通過。實機唯讀對照：原 shell 舊版 **24.794 秒／12 列** → 新版 **1.030 秒／32 列**；另次 JSON 實測 **6.024 秒**，盤點 30 個 `tmux` 前景逐項吻合 + 2 個直連實例，其中 21/32 項身分無法完整確認只供盤點不可重啟。**限制**：樣本不同不可保證固定秒數；本次未執行真實重啟及真實工具更新，且尚未於 Linux 實機或遠端 CI 驗證 | 整合（離線＋macOS 唯讀實測） | 顯式／預設 | 本機唯讀盤點計時與離線隔離假宿主／假 PTY 環境（零升級、不動日常對話） | `ai-refresh --status`（預設／`--format json`）、`cli::test::*`、`engine::test::*`、`host::test::*` | 核對盤點耗時實測、30 `tmux` + 2 直連吻合、21/32 項未確認候選僅供盤點不可重啟、互動進度列清除、繁中表格與 `--reload` 零升級；不留存任何真實 pane 名稱或 ID | 無副作用，無須清理（不留存私人資訊） |

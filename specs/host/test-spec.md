@@ -111,6 +111,49 @@
 
 - 精確回傳 `argv`、`cwd` 與 `exe_deleted` 旗標。
 
+### HST-T07：每輪共用 `ps` 快照、只深查目標程序、限制並行與 `session:window.pane` 解析
+
+對應規格：[specs/host/spec.md](spec.md) `HST-01`、`HST-03`
+
+測試目標：
+
+驗證單輪盤點 10+ 個終端機節點時僅呼叫 1 次系統 `ps`、不對非目標工具（如 `zsh`、`vim`、`python`）執行 `lsof`/`sysctl` 深查、並行查詢受上限約束、正確解析 `tmux` `session:window.pane`，且正式操作二次複核時繞過快取重新查證。
+
+#### Given
+
+- 假 `CommandRunner` 與計數器，模擬 12 個 `tmux` pane（僅 2 個執行目標 AI CLI，其餘 10 個為一般 shell／編輯器），含 `session_name:window_index.pane_index` 欄位。
+
+#### When
+
+- 執行一輪 `TmuxHost::list()` 盤點，再針對其中 1 個目標實例觸發正式操作前二次複核。
+
+#### Then
+
+- 盤點輪次內 `ps` 呼叫次數為 `1`；深層屬性查詢（如 `lsof`）僅針對 2 個目標工具及其必要關聯行程執行，其餘 10 個無關 pane 為 `0` 次。
+- `DiscoveredInstance` 正確保留 `pane_id` 與 `session:window.pane` 顯示位置。
+- 正式操作前二次複核重新呼叫最新行程查詢（不沿用舊快照）。
+
+### HST-T08：macOS 舊執行檔被替換時補列未確認候選且禁止僅靠名稱重啟
+
+對應規格：[specs/host/spec.md](spec.md) `HST-03`、[specs/engine/spec.md](../engine/spec.md) `ENG-01`、`ENG-03`
+
+測試目標：
+
+驗證在 macOS 上當目標工具舊執行檔已被替換導致 `exe_path` 失效或標記刪除時，盤點仍可依可信前景行程與 TTY 資料補列為未確認候選（不漏列於 `--status`），但在 `--dry-run`／`refresh`／`--reload` 下絕不因名稱匹配而放行重啟。
+
+#### Given
+
+- 合成 macOS 盤點環境：1 個 `tmux` pane 內有位於 `pane_pid` 祖先鏈下的前景行程（同 TTY、`argv`/`comm` 指向 `codex`／`claude`／`agy`），但其 `exe_path` 因舊檔已被替換而無法取得或已失效（`None`／`exe_deleted = true`）。
+
+#### When
+
+- 執行盤點（`--status`）以及預演／正式寫入流程（`--dry-run`、`refresh`、`--reload`）。
+
+#### Then
+
+- `--status` 確實補列出該未確認候選實例（不靜默漏列），並標示實際版本／路徑未確認。
+- `--dry-run`、`refresh` 與 `--reload` 一律保守略過該未確認候選（`Skipped(Unsupported)`，不更新、零送鍵），絕不僅靠行程名稱放行重啟。
+
 ## 測試實作
 
 ### 案例追溯
@@ -123,3 +166,5 @@
 | HST-T04 | `src/host/test.rs`／`host::test::shell_escape_prevents_injection_and_rejects_newlines` | 單元 | 預設 | 含特殊字元與控制字元字串 | `shell_escape_posix(s)` | 驗證轉義字串與控制字元拒絕 | 無 |
 | HST-T05 | `src/host/test.rs`／`host::test::synthetic_procfs_reads_tty_argv_cwd_exe_and_child_tree` | 單元 | 預設 | `TempDir` 合成 `/proc/<pid>` | `ProcInspector::inspect_root(tty)` | 驗證 `argv`、`cwd`、`exe_deleted` 與子行程樹 | 自動刪除 `TempDir` |
 | HST-T06 | `src/host/test.rs`／`host::test::mac_boundaries` | 單元 | 預設 | 合成 `KERN_PROCARGS2` 位元組緩衝區 | `process::mac_args(&raw)` | 驗證正常解碼與截斷緩衝區拒絕 | 無 |
+| HST-T07 | `src/host/test.rs`／`host::test::batch_query_scales_by_round_not_panes`、`mixed_mac_inventory_lists_all_foreground_tools` | 單元 | 預設 | 假 `CommandRunner` 計數器與多組混合 `tmux` pane（含 `session:window.pane`） | `TmuxHost::scan`、`ProcInspector` | 斷言單輪 `ps` 共用不隨 pane 數線性暴增、非目標程序零深查、並行受控、二次複核重新查證 | 無 |
+| HST-T08 | `src/host/test.rs`／`host::test::mac_missing_image_stays_visible_without_executable`、`src/engine/test.rs`／`engine::test::hint_only_is_never_a_write_target_or_caller_authority` | 單元／整合 | 預設 | macOS 舊執行檔已被替換（`exe_path` 缺漏或失效）但同 TTY 前景行程與 `pane_pid` 祖先鏈可信 | `TmuxHost::scan`、`RefreshEngine::with_dependencies` | 斷言 `--status` 補列未確認候選不漏列，且寫入／預演／`--reload` 一律拒絕僅靠名稱重啟（`Skipped(Unsupported)`、零送鍵、亦不作為呼叫者授權依據） | 無 |

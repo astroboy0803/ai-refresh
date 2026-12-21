@@ -2,7 +2,7 @@
 
 以單一純 Rust CLI 實作的終端機 AI CLI 版本盤點與受控批次更新工具，支援 **macOS／Linux 的 `tmux`** 以及 **macOS 直連 `iTerm2`** 中的 **Codex CLI（`codex`）**、**Claude Code（`claude`）** 與 **Antigravity CLI（`agy`）**。
 
-> **目前專案狀態（離線品質門檻、macOS 隔離實測與 `codex`/`agy` 真實兩輪明確 ID 續接均已通過；`claude` 真實重啟受本機路由限制未驗、無真實升級、未跑 Linux 或遠端 CI）**：本機已完成 **54 通過／0 失敗／2 ignored**（另單獨執行隔離 `tmux` 顯式測試通過，前輪隔離 `iTerm2` 亦通過）、Coverage Gate 12/12 正式檔逐檔達標（最低 **91.74%**，門檻 90%）、`cargo fmt --all -- --check` 通過、release build 通過、最終 Release 唯讀實機盤點（21 實例，ID 18/21，閒置 15／忙碌 2／待授權 1／未知 3，`caller=1` 代理對話 ID 比對）、`Claude` 內建 `/restart` 優先策略實作與 SHA-256 索引定稿。`codex` 與 `agy` 已於無真實升級下通過兩輪真實隨機碼明確 ID 續接驗收；`claude` 因真實 TUI 信任後退出且 `-p` 遇本機路由 `ECONNREFUSED` 未驗證真實重啟，且尚未於 Linux 實機或遠端 CI 驗證。
+> **目前專案狀態（`v0.2.0` 發行版已通過本機離線品質門檻與 macOS 唯讀盤點實測；尚未於 Linux 實機或遠端 CI 驗證）**：本機已完成 **65 通過／0 失敗／2 忽略**、Coverage Gate **13/13 正式檔逐檔達標（最低 91.16%，門檻 90%）**、`cargo fmt --all -- --check` 通過、release build（`0.2.0`）通過與 SHA-256 索引定稿。macOS 唯讀盤點實測：原 shell 舊版 **24.794 秒／12 列**改善至新版 **1.030 秒／32 列**；另次 JSON 實測 **6.024 秒**（30 個 `tmux` 前景逐項吻合 + 2 個直連實例，其中 21/32 項身分無法完整確認僅供盤點不可重啟；樣本不同不可保證固定秒數）。本次 `v0.2.0` **未執行真實重啟及真實工具更新**，亦未預先宣稱遠端 CI 或 Linux 實機通過。
 
 ## 核心安全原則
 
@@ -15,7 +15,24 @@
 - **二次複核、重啟後驗證與失敗復原**：送出 `/exit` 前即時二次複核；退出逾時（15 秒）絕不 `SIGKILL`；原位啟動後於 20 秒內驗證新 PID、父 shell、執行檔、`cwd`、對話 ID、版本與 2 秒穩定存活；失敗或自動復原舊版皆回傳結束碼 `12`，絕不關閉 pane 並提供手動復原指令。
 - **最小信任鏈與精確鎖定依賴**：執行期直接依賴 `clap 4.6.10`、`serde 1.0.230`、`serde_json 1.0.157`、`libc 0.2.191`、`toml 0.8.23`（開發測試依賴 `tempfile 3.27.0`），全數精確鎖定於 `Cargo.toml` 與 `Cargo.lock`。
 
-## 從原始碼建置（Rust）
+## 安裝與升級
+
+### 透過第三方 Homebrew Tap 安裝與升級（原始碼編譯）
+
+公開 tap `astroboy0803/homebrew-tap` 提供 `ai-refresh` `0.2.0` 的固定 Git commit 原始碼建置（建置期依賴 Rust，尚非預編譯 bottle）：
+
+```bash
+# 首次安裝（Homebrew 6+ 須先檢視 Formula 並明確信任）
+brew tap astroboy0803/tap
+brew trust --formula astroboy0803/tap/ai-refresh
+brew install astroboy0803/tap/ai-refresh
+
+# 由 0.1.0 升級至 0.2.0
+brew update
+brew upgrade ai-refresh
+```
+
+### 從原始碼建置（Rust）
 
 ```bash
 cargo build --release --locked --offline --bin ai-refresh
@@ -29,12 +46,18 @@ install -m 755 target/release/ai-refresh ~/.local/bin/ai-refresh
 ai-refresh --help
 ai-refresh --version
 
-# 唯讀盤點所有工具與終端機實例（零副作用、不取鎖）
+# 唯讀盤點所有工具與終端機實例（零副作用、不取鎖；v0.2.0 預設繁中表格，含 --timeout 預設 30 秒、--verbose/--quiet）
 ai-refresh --status
+ai-refresh --status --timeout 30 --verbose
+ai-refresh --status --quiet
 ai-refresh codex --status --format json
 
 # 預演即將執行的更新與重啟計畫（零副作用、不取鎖）
 ai-refresh --dry-run
+
+# v0.2.0：主動同版原位重啟續接（不執行升級；保留全部安全閘門，無法保證帳號切換成功、不自動跨帳號送出提示）
+ai-refresh --dry-run --reload
+ai-refresh --reload
 
 # 批次更新並僅原位重啟「確定閒置、版本變更、具明確對話 ID、具父 shell 擁有權、非呼叫者」的實例
 ai-refresh
@@ -70,6 +93,7 @@ ai-refresh --protect-pane %3
 | Linux `tmux` | 核心支援 | 合成 `/proc` 離線測試通過、已定義 CI；**未跑 Linux 實機或遠端 CI**（待 P4） |
 | `codex` / `agy` | 核心支援 | 磁碟版本 `codex 0.178.0`、`agy 1.5.32`；已於無真實升級下通過兩輪真實隨機碼明確 ID 原位續接驗收（`codex` 首輪另靠測試紀錄額外核對，測試終端與暫存已清理、保留歷史） |
 | `claude` | 核心支援 | 磁碟版本 `2.1.351`；已實作官方 footer `/restart` 優先（別名 `/update`）並通過離線與隔離 `tmux` 替身實測（無 `argv` ID 依 PID 證據成功、錯誤 ID 單發不補送）；真實 TUI 信任後退出且 `-p` 本機路由 `ECONNREFUSED`，**未驗證真實 `claude` 重啟或真實升級** |
+| **`v0.2.0` 發行版** | 本機定稿（待遠端 CI 與 Linux 實機驗收） | 65 通過／0 失敗／2 忽略、13/13 覆蓋率最低 **91.16%**、`fmt` 與 release 通過；原 shell 盤點 **24.794s／12 列 → 1.030s／32 列**，另次 JSON 實測 **6.024s**（30 `tmux` 前景逐項吻合 + 2 直連，21/32 項身分無法完整確認只供盤點不可重啟；樣本不同不保證固定秒數）；**未執行真實重啟及更新、未跑 Linux 或遠端 CI** |
 | Windows / 其他終端機 | 不支援 | 不在範圍內 |
 
 ## 專案文件入口

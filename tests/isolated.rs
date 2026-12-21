@@ -279,6 +279,8 @@ fn scenario(binary: &Path, tool: ToolKind, case: &str, iterm: bool) {
     std::env::set_var("AI_REFRESH_LOCK", root.join("lock"));
     let report = RefreshEngine::with_dependencies(
         RefreshRequest {
+            reload: false,
+            status_timeout: None,
             mode: if case == "wait" {
                 RunMode::RefreshWait
             } else {
@@ -456,6 +458,8 @@ fn caller_probe(mode: &str) {
     let run = |protect_pane| {
         RefreshEngine::with_dependencies(
             RefreshRequest {
+                reload: false,
+                status_timeout: None,
                 mode: RunMode::Refresh,
                 target_tools: vec![ToolKind::Codex],
                 wait_timeout: 1,

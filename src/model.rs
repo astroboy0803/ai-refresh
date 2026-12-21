@@ -93,6 +93,8 @@ pub enum PidBinding {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiscoveredInstance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(skip)]
     pub binding: PidBinding,
     pub tty: String,
@@ -120,6 +122,8 @@ pub struct ToolVersionSummary {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstanceOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(default)]
     pub id_source: Option<String>,
     pub host: HostKind,
@@ -170,6 +174,8 @@ impl RefreshReport {
     }
 }
 pub struct RefreshRequest {
+    pub reload: bool,
+    pub status_timeout: Option<u64>,
     pub mode: RunMode,
     pub target_tools: Vec<ToolKind>,
     pub wait_timeout: u64,

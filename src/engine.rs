@@ -34,6 +34,7 @@ pub trait UpdateExecutor: Send + Sync {
     }
 }
 type Image = (String, String);
+mod scan;
 mod update;
 pub use update::SystemUpdateExecutor;
 pub trait Clock: Send + Sync {
@@ -90,7 +91,13 @@ impl RefreshEngine {
         let mut warnings = vec![];
         let mut instances = vec![];
         let mut tools = vec![];
-        let mut discovered = vec![];
+        let started = Instant::now();
+        crate::cli::phase("盤點終端機與版本");
+        let hosts = hosts
+            .into_iter()
+            .map(std::sync::Arc::<dyn TerminalHost>::from)
+            .collect::<Vec<_>>();
+        let updater = std::sync::Arc::<dyn UpdateExecutor>::from(updater);
         let mut lock = None;
         if matches!(request.mode, RunMode::Refresh | RunMode::RefreshWait) {
             let path = std::env::var_os("AI_REFRESH_LOCK")
@@ -104,11 +111,19 @@ impl RefreshEngine {
                 }
             })?);
         }
-        for h in &hosts {
-            match h.list() {
-                Ok(mut v) => discovered.append(&mut v),
-                Err(e) => warnings.push(sanitize(&e.to_string())),
-            }
+        let mut target = if request.target_tools.is_empty() {
+            ToolKind::all().to_vec()
+        } else {
+            request.target_tools.clone()
+        };
+        target.sort();
+        target.dedup();
+        let status = request.mode == RunMode::Status;
+        let mut scan = scan::collect(&hosts, &updater, &target, &request, started);
+        warnings.append(&mut scan.warnings);
+        let mut discovered = scan.rows;
+        if request.reload {
+            warnings.push("僅重新載入，不升級工具，無法保證帳號切換成功。".into());
         }
         discovered.sort_by_key(|x| (x.host, x.target_id.clone(), x.pid));
 
@@ -125,27 +140,33 @@ impl RefreshEngine {
                 })?;
             target.caller = true;
         }
-        if updater.requires_caller() && !discovered.iter().any(|d| d.caller) {
+        if updater.requires_caller() && !discovered.iter().any(|d| d.caller && d.exe_path.is_some())
+        {
             let message = "caller unresolved; specify --protect-pane %NUMBER".to_owned();
             if write {
                 return Err(EngineError::HostFatal(message));
             }
             warnings.push(message);
         }
-        let mut target = if request.target_tools.is_empty() {
-            ToolKind::all().to_vec()
-        } else {
-            request.target_tools.clone()
-        };
-        target.sort();
-        target.dedup();
         let mut seen = std::collections::BTreeSet::new();
         discovered.retain(|d| target.contains(&d.tool) && seen.insert(d.tty.clone()));
         for &tool in &target {
-            let old = updater.installed(tool).ok().filter(valid);
+            let version_pending = status && !scan.versions.contains_key(&tool);
+            let old = if status {
+                scan.versions.remove(&tool).flatten()
+            } else {
+                updater.installed(tool).ok()
+            }
+            .filter(valid);
             let stable = old
                 .as_ref()
-                .and_then(|b| updater.stable(tool, &b.1).ok())
+                .and_then(|b| {
+                    if status {
+                        scan.paths.remove(&tool)
+                    } else {
+                        updater.stable(tool, &b.1).ok()
+                    }
+                })
                 .filter(|s| s.starts_with('/'));
             let mut next = old.clone();
             let mut success = None;
@@ -161,12 +182,18 @@ impl RefreshEngine {
                     updater: updater.as_ref(),
                     d,
                 };
-                let state = if d.caller {
+                let state = if status {
+                    scan.states
+                        .get(&(d.host, d.pid))
+                        .copied()
+                        .unwrap_or(SessionState::Unknown)
+                } else if d.caller || d.exe_path.is_none() {
                     SessionState::Unknown
                 } else {
                     tx.state(d.has_children)
                 };
                 let mut out = InstanceOutcome {
+                    location: d.location.clone(),
                     id_source: resume_args(d).map(|_| {
                         if adapter(tool).conversation_id(&d.argv).is_some() {
                             "argv".into()
@@ -186,9 +213,22 @@ impl RefreshEngine {
                     diagnostic: None,
                     manual_recovery_command: None,
                 };
-                if d.caller {
+                if d.exe_path.is_none() {
+                    out.state = SessionState::Unknown;
+                    out.version_before = None;
+                    out.action = Skipped(if d.caller { Caller } else { Unsupported });
+                    out.diagnostic = Some("前景工具僅有身分提示，無法確認執行檔，不可重啟".into());
+                } else if d.caller {
                     out.action = InstanceAction::Skipped(SkipReason::Caller)
-                } else if request.mode != RunMode::Status {
+                } else if version_pending {
+                    out.state = SessionState::Unknown;
+                    out.action = Skipped(Unsupported);
+                    out.diagnostic = Some("版本查詢未完成".into());
+                } else if status && !scan.states.contains_key(&(d.host, d.pid)) {
+                    out.action = Skipped(Unsupported);
+                    out.diagnostic = Some("未能確認畫面，已略過".into());
+                } else if !status {
+                    crate::cli::phase("複核程序與閒置狀態");
                     match tx.prepare(&request, &mut out, old.as_ref(), stable.as_deref()) {
                         Ok(snapshot) => ready.push((tx, snapshot, instances.len())),
                         Err(reason) => out.action = InstanceAction::Skipped(reason),
@@ -197,9 +237,11 @@ impl RefreshEngine {
                 instances.push(out);
             }
             if write
+                && !request.reload
                 && !ready.is_empty()
                 && ready.iter().all(|(_, s, _)| Some(&s.old) == old.as_ref())
             {
+                crate::cli::phase("更新工具版本");
                 next = if updater.installed(tool).ok() == old && updater.update(tool).is_ok() {
                     updater
                         .installed(tool)
@@ -220,10 +262,11 @@ impl RefreshEngine {
                 out.version_after = next.as_ref().map(|n| n.0.clone());
             }
             for (tx, snapshot, index) in ready {
+                crate::cli::phase("確認重啟與續接");
                 let o = &mut instances[index];
                 o.action = match &next {
                     None => InstanceAction::Skipped(SkipReason::ToolUpdateFailed),
-                    Some(n) if n.0 == snapshot.old.0 => {
+                    Some(n) if !request.reload && n.0 == snapshot.old.0 => {
                         InstanceAction::Skipped(SkipReason::UpToDate)
                     }
                     Some(_) if !write => InstanceAction::WouldRestart,
@@ -439,6 +482,7 @@ impl Transaction<'_> {
                     if left.is_zero() {
                         return Err(WaitTimeout);
                     }
+                    crate::cli::phase("等待工具閒置");
                     self.clock.sleep(left.min(Duration::from_secs(2)));
                 }
                 result => break result?.0,
@@ -449,7 +493,7 @@ impl Transaction<'_> {
             image.0 = v.clone();
             image.1 = d.exe_path.clone().ok_or(Unsupported)?
         }
-        out.version_before = Some(image.0.clone());
+
         Ok(Snapshot {
             argv,
             shell,
@@ -475,7 +519,7 @@ impl Transaction<'_> {
             && p.active_children.is_empty()
             && !rows.iter().any(|x| x.pid == d.pid || x.ppid == p.pid)
     }
-    fn launch(&self, s: &Snapshot, cmd: &str, image: &Image) -> Option<u32> {
+    fn launch(&self, s: &Snapshot, cmd: &str, image: &Image, recovery: bool) -> Option<u32> {
         let d = self.d;
         if !self.shell_ready(s) {
             return None;
@@ -485,9 +529,15 @@ impl Transaction<'_> {
             return None;
         }
         self.host.deliver(&d.target_id, &d.tty, cmd, false).ok()?;
-        self.verify(s, image, false)
+        self.verify(s, image, false, recovery)
     }
-    fn verify(&self, s: &Snapshot, image: &Image, native: bool) -> Option<u32> {
+    fn verify(
+        &self,
+        s: &Snapshot,
+        image: &Image,
+        native: bool,
+        cmd_is_recovery: bool,
+    ) -> Option<u32> {
         let d = self.d;
         let end = self.clock.now() + Duration::from_secs(20);
         let mut candidate = None;
@@ -531,7 +581,7 @@ impl Transaction<'_> {
                             if !self.host.bound(&d.target_id, &d.tty) || !self.proc.is_alive(pid) {
                                 return None;
                             }
-                            let verified = if image == &s.old {
+                            let verified = if image == &s.old && cmd_is_recovery {
                                 self.updater.previous(&image.1, &image.0)
                             } else {
                                 self.updater.installed(d.tool).ok().as_ref() == Some(image)
@@ -570,14 +620,16 @@ impl Transaction<'_> {
             Ok((_, offered)) => offered,
         };
         if offered && native_claude(d, next) {
+            o.manual_recovery_command = Some(s.cmd.clone());
             o.diagnostic = Some("native restart unverified; no retry".into());
             if self
                 .host
                 .deliver(&d.target_id, &d.tty, "/restart", true)
                 .is_ok()
             {
-                if let Some(pid) = self.verify(s, next, true) {
+                if let Some(pid) = self.verify(s, next, true, false) {
                     o.new_pid = Some(pid);
+                    o.manual_recovery_command = None;
                     o.diagnostic = None;
                     return RestartedVerified;
                 }
@@ -606,7 +658,7 @@ impl Transaction<'_> {
         {
             return FailedVerification;
         }
-        if let Some(pid) = self.launch(s, &s.cmd, next) {
+        if let Some(pid) = self.launch(s, &s.cmd, next, false) {
             o.new_pid = Some(pid);
             o.manual_recovery_command = None;
             o.diagnostic = None;
@@ -624,7 +676,7 @@ impl Transaction<'_> {
                 &s.id,
                 d.cwd.as_deref().unwrap_or_default(),
             ) {
-                if let Some(pid) = self.launch(s, &cmd, &s.old) {
+                if let Some(pid) = self.launch(s, &cmd, &s.old, true) {
                     o.new_pid = Some(pid);
                     o.version_after = Some(s.old.0.clone());
                     return RecoveredToPreviousVersion;

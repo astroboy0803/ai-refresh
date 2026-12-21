@@ -8,7 +8,7 @@
 
 本目標負責：
 
-- 解析 `ai-refresh [codex|claude|agy] [--protect-pane %NUMBER] [--status] [--dry-run] [--wait] [--wait-timeout <secs>] [--format text|json]` 參數並驗證格式、互斥與數值邊界。
+- 解析 `ai-refresh [codex|claude|agy] [--protect-pane %NUMBER] [--status [--timeout <secs>]] [--dry-run] [--reload] [--wait] [--wait-timeout <secs>] [--format text|json] [--verbose | --quiet]` 參數並驗證格式、互斥與數值邊界。
 - 將解析後的執行請求委派給 `engine` 模組（[specs/engine/spec.md](../engine/spec.md)）。
 - 將 `RefreshReport` 格式化為人類可讀純文字（`text`）或機器可讀 JSON（`json`）輸出至 `stdout`，將診斷錯誤輸出至 `stderr`。
 - 將引擎結果對應至穩定語意結束碼。
@@ -67,11 +67,15 @@
 |---|---|---|---|---|
 | `tool` | `Option<ToolKind>` | 選填 | 全部（`codex`、`claude`、`agy`） | 僅接受 `codex`、`claude`、`agy`（區分大小寫，小寫）；其餘值回傳結束碼 `2` |
 | `--protect-pane` | `Option<String>` | 選填（無法自動辨識呼叫者時正式更新必填） | `None` | 明確排除指定的 `tmux` AI pane；格式須為 `%` 後接 1 位以上 ASCII 數字（如 `%3`），格式不符回傳結束碼 `2`。當程式從脫離終端機的環境（例如背景代理）執行且無法自動定位呼叫者時，正式更新未指定此旗標或目標不存在／模糊會由引擎拒絕並回傳結束碼 `1` |
-| `--status` | `bool` | 選填 | `false` | 純唯讀盤點模式；與 `--dry-run`、`--wait`、`--wait-timeout` 互斥 |
-| `--dry-run` | `bool` | 選填 | `false` | 非破壞性預演模式；與 `--status`、`--wait`、`--wait-timeout` 互斥 |
-| `--wait` | `bool` | 選填 | `false` | 輪詢等待 `Busy` 實例轉為 `Idle` 後重啟；與 `--status`、`--dry-run` 互斥 |
+| `--status` | `bool` | 選填 | `false` | 純唯讀盤點模式；與 `--dry-run`、`--reload`、`--wait`、`--wait-timeout` 互斥 |
+| `--timeout` | `u64`（秒） | 選填（僅限 `--status`） | `30`（`--status` 預設） | 總盤點逾時秒數（正整數，例如 `1..=3600`）；僅可搭配 `--status` 使用，未搭配 `--status` 或越界回傳結束碼 `2` |
+| `--dry-run` | `bool` | 選填 | `false` | 非破壞性預演模式；可搭配 `--reload`（`--dry-run --reload`），與 `--status`、`--timeout`、`--wait`、`--wait-timeout` 互斥 |
+| `--reload` | `bool` | 選填 | `false` | 主動同版原位重啟續接模式，**不執行任何工具或套件升級**；可搭配 `--dry-run`、`--wait`、`--protect-pane`，與 `--status`、`--timeout` 互斥 |
+| `--wait` | `bool` | 選填 | `false` | 輪詢等待 `Busy` 實例轉為 `Idle` 後重啟（可搭配正式更新或 `--reload`）；與 `--status`、`--dry-run` 互斥 |
 | `--wait-timeout` | `u64`（秒） | 選填 | `300` | 僅可搭配 `--wait` 使用；允許範圍 `1..=3600`；超出範圍或未搭配 `--wait` 時回傳結束碼 `2` |
-| `--format` | `OutputFormat` | 選填 | `text` | 僅接受 `text` 或 `json` |
+| `--format` | `OutputFormat` | 選填 | `text` | 僅接受 `text` 或 `json`；`json` 維持既有 `schema_version: 1` 向後相容契約且不受進度輸出污染 |
+| `--verbose` | `bool` | 選填 | `false` | 輸出額外診斷資訊（詳細略過原因、階段／逾時警告與耗時細節）；與 `--quiet` 互斥 |
+| `--quiet` | `bool` | 選填 | `false` | 關閉互動進度列與非必要輔助資訊，僅顯示最終精簡結果；與 `--verbose` 互斥 |
 | `-h`, `--help` | `bool` | 選填 | `false` | 顯示說明並以結束碼 `0` 結束 |
 | `-V`, `--version` | `bool` | 選填 | `false` | 顯示 `ai-refresh` 版本並以結束碼 `0` 結束 |
 
@@ -120,14 +124,15 @@
 
 行為規則：
 
-- 解析位置參數 `tool` 與旗標 `--status`、`--dry-run`、`--wait`、`--wait-timeout`、`--format`、`--help`/`-h`、`--version`/`-V`。
+- 解析位置參數 `tool` 與旗標 `--protect-pane`、`--status`、`--timeout`、`--dry-run`、`--reload`、`--wait`、`--wait-timeout`、`--format`、`--verbose`、`--quiet`、`--help`/`-h`、`--version`/`-V`。
 - 收到 `--help`/`-h` 或 `--version`/`-V` 時，直接將說明或版本輸出至 `stdout` 並以結束碼 `0` 退出（`stderr` 為空，不觸發任何宿主探索）。
 - 若同時指定以下任一衝突組合，立即拒絕執行：
-  - `--status` 與 `--dry-run`
-  - `--status` 與 `--wait`
-  - `--dry-run` 與 `--wait`
+  - `--status` 與 `--dry-run`、`--reload`、`--wait` 或 `--wait-timeout`
+  - `--dry-run` 與 `--wait` 或 `--wait-timeout`（注意：**允許 `--dry-run --reload`**）
+  - `--verbose` 與 `--quiet`
+  - 指定 `--timeout` 但未指定 `--status`
   - 指定 `--wait-timeout` 但未指定 `--wait`
-- 若 `--wait-timeout` 為 `0` 或大於 `3600`，立即拒絕執行。
+- 若 `--wait-timeout` 為 `0` 或大於 `3600`，或 `--timeout` 為 `0`（或超出允許範圍），立即拒絕執行。
 
 輸出與副作用：
 
@@ -149,12 +154,22 @@
 
 行為規則：
 
-- `text` 模式必須清楚列出：
-  1. 運作模式與各目標工具版本狀態（更新前 → 更新後，或唯讀目前版本）。
-  2. 每個偵測實例的宿主（`tmux`／`iterm2`）、目標位置、工具、PID、狀態（`Idle`／`Busy`／`AwaitingApproval`／`Unknown`）、處置結果與原因。
-  3. 凡驗證失敗或需人工介入者，明確印出已轉義的手動復原指令（`cd -- <cwd> && <cmd>`）。
-  4. 結尾計數摘要與任何降級警告。
-- `json` 模式必須輸出單一合法 JSON 物件至 `stdout`，不混入非 JSON 雜訊文字。
+- `text` 模式預設以清楚的台灣繁體中文表格呈現：
+  1. 運作模式與各目標工具版本對照（磁碟安裝版本與實際執行版本）。
+  2. 每個偵測實例的終端機位置（`tmux` 顯示 `session:window.pane` 如 `work:1.0`；`iTerm2` 顯示對應識別）、工具、實際版本、安裝版本、安全狀態（閒置／忙碌／待授權／未知）與處置結果。
+  3. 結尾摘要計數與總耗時（如盤點／執行經過秒數）。
+  4. 凡驗證失敗或需人工介入者，明確印出已轉義的手動復原指令（`cd -- <cwd> && <cmd>`）。
+- **詳細度控制**：
+  - `--verbose`：額外印出診斷明細（略過原因、各階段／逾時警告與補充資訊）。
+  - `--quiet`：關閉互動進度列與非必要輔助文字，只輸出最終精簡結果（致命錯誤仍寫入 `stderr`）。
+- **互動進度顯示（`stderr`）**：
+  - 僅在 `--format text`、`stderr` 為互動式 TTY 且未指定 `--quiet` 時啟用。
+  - 啟動後立即於 `stderr` 顯示目前階段名稱與經過秒數，阻塞期間每秒刷新（原地覆寫且於窄終端寬度下避免換行殘留），輸出最終結果或程序退出前必須清除進度列不留殘影。
+  - `--format json`、`--quiet` 或非 TTY `stderr`（例如重導向／管線）一律**禁止輸出任何進度列**。
+- **窄窗與逾時輸出表現**：
+  - 窄窗狀態下若目標工具提示列或 footer 折行／截斷而無法完整匹配，狀態欄維持 fail-closed 標示為未知（`Unknown`），不誤導為可安全重啟。
+  - `--status --timeout` 發生總盤點逾時時，仍輸出已完成確認之部分表格與摘要，並將逾時與跳過未確認節點資訊清楚寫入 `warnings`。
+- `json` 模式必須輸出單一合法 JSON 物件至 `stdout`，維持既有 `schema_version: 1` 欄位與型別完全向後相容，絕不混入進度列或非 JSON 雜訊文字。
 - 所有輸出不得包含真實對話正文、完整終端機捲動歷史或憑證／token 字串。
 
 輸出與副作用：

@@ -179,6 +179,49 @@
 - 終端機僅收到 1 次 `/restart`，`/exit` 送鍵次數為 `0`，零 `SIGKILL`，零關閉 pane。
 - 實例標記 `FailedVerification`，提供脫敏診斷與 `manual_recovery_command`（CLI 結束碼 `12`）。
 
+### ENG-T09：`--status --timeout` 總盤點逾時保留部分結果並跳過未確認實例
+
+對應規格：[specs/engine/spec.md](spec.md) `ENG-01`、`ENG-02`
+
+測試目標：
+
+驗證 `--status` 在總盤點耗時超過 `--timeout`（預設 30 秒）時，立即停止等待剩餘節點，保留已完成盤點的部分結果與逾時 `warnings`，所有未確認實例安全跳過且零寫入副作用。
+
+#### Given
+
+- 假宿主含 3 個終端機節點：前 2 個迅速完成盤點，第 3 個模擬阻塞超過總逾時上限（透過虛擬時鐘或可控延遲模擬）。
+
+#### When
+
+- 以 `RunMode::Status` 與 `status_timeout = Some(30)` 呼叫 `RefreshEngine::with_dependencies`。
+
+#### Then
+
+- 回傳已完成的前 2 筆部分結果，未確認的第 3 筆安全跳過（不得推測為 `Idle`）。
+- `report.warnings` 包含總盤點逾時摘要；零取鎖、零更新、零送鍵。
+
+### ENG-T10：`--reload` 與 `--dry-run --reload` 主動同版重啟續接（零升級、保留全部安全閘門、禁跨帳號送出提示）
+
+對應規格：[specs/engine/spec.md](spec.md) `ENG-08`、`ENG-05`、`ENG-06`
+
+測試目標：
+
+驗證 `--reload` 即使執行中版本與磁碟安裝版本相同，仍可安全原位重啟續接且全程不執行工具升級；`--dry-run --reload` 零副作用預演；所有既有安全硬規則（呼叫者排除、脫離終端機保護、明確 ID、草稿、忙碌、待授權、二次複核）全數生效，且絕不自動送出測試 prompt。
+
+#### Given
+
+- 合成多實例環境（皆與磁碟已安裝版本相同）：(A) 確認 `Idle` 且具明確 ID 的非呼叫者實例；(B) 呼叫者自身；(C) 含草稿（`Unknown`）；(D) 忙碌（`Busy`）；(E) 待授權（`AwaitingApproval`）；(F) 無明確 ID。
+
+#### When
+
+- 分別以 `--dry-run --reload` 與正式 `--reload` 執行 `RefreshEngine::with_dependencies`。
+
+#### Then
+
+- 兩者皆呼叫 `updater.update` **0 次**（零升級）。
+- `--dry-run --reload`：實例 A 標記 `WouldRestart`，其餘依序標記對應安全略過原因；零取鎖、零送鍵。
+- 正式 `--reload`：送鍵前執行即時重新查證；僅實例 A 經優雅退出（或符合條件之 `Claude` 官方 `/restart`）原位續接並達 `RestartedVerified`，其餘零送鍵；全程未送出任何跨帳號驗證或測試 prompt。
+
 ## 測試實作
 
 ### 案例追溯
@@ -193,3 +236,5 @@
 | ENG-T06 | `src/engine/test.rs`／`engine::test::transaction_refusal_matrix`（`timeout`/`wrong-shell`/`version`/`id`/`fatal`/`missing`/`rollback-fail`/`recover`） | 單元 | 預設 | 退出逾時、錯誤 shell、版本／ID 不符、致命錯誤、舊檔遺失與單次復原 | `RefreshEngine::with_dependencies` | 斷言最多 1 次復原、零關閉 pane、含手動復原指令 | 自動清理 `TempDir` |
 | ENG-T07 | `src/engine/test.rs`／`engine::test::claude_native_is_single_shot`、`pid_resolution_rechecked_and_never_overrides_conflicts`、`native_install_requires_same_directory_and_version` | 單元 | 預設 | `Claude` 官方 footer 明示 `/restart`（含無 `argv` ID 依 PID 證據）、未明示回退、不明略過、原生目錄／版本一致性與 `Codex`/`Agy` 對照 | `RefreshEngine::with_dependencies` | 斷言優先 `/restart`（零 `/exit`）、未支援回退 `/exit` + `--resume`、不明零送鍵、`Codex`/`Agy` 不送 `/restart` | 自動清理 `TempDir` |
 | ENG-T08 | `src/engine/test.rs`／`engine::test::claude_native_is_single_shot`（`claude-timeout`、`claude-send-error`、`claude-wrong-id`、`claude-wrong-version`） | 單元 | 預設 | `Claude` 送出 `/restart` 後逾時、送出失敗、對話 ID 不符或版本不符 | `RefreshEngine::with_dependencies` | 斷言僅送出 1 次 `/restart`、不二次送出 `/exit`、不關閉 pane、標記 `FailedVerification`（結束碼 `12`） | 自動清理 `TempDir` |
+| ENG-T09 | `src/engine/test.rs`／`engine::test::timed_status_retains_completed_rows_and_bounds_concurrency`、`bounded_read_command` | 單元 | 預設 | 假宿主模擬受控並行（上限 6 worker）與部分節點逾時阻塞 | `RefreshEngine::with_dependencies`（`Status`） | 斷言保留已完成部分結果、未確認節點安全跳過、`warnings` 記錄逾時、零寫入副作用 | 自動清理 `TempDir` |
+| ENG-T10 | `src/engine/test.rs`／`engine::test::reload_never_upgrades`、`hint_only_is_never_a_write_target_or_caller_authority` | 單元 | 預設 | 同版多實例混合場景（閒置／呼叫者／草稿／忙碌／授權／無 ID／未確認候選） | `RefreshEngine::with_dependencies`（`DryRun`/`Refresh` + `reload: true`） | 斷言 `update` 呼叫 0 次、`--dry-run --reload` 零送鍵、正式 `--reload` 重新查證且僅重啟安全閒置實例、未確認候選不可重啟亦不具呼叫者授權效力、零自動測試 prompt | 自動清理 `TempDir` |

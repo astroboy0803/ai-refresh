@@ -127,7 +127,7 @@ fn foreground_inventory() {
                     45 => "/bin/tmux",
                     _ => "/bin/codex",
                 };
-                Some((
+                Some(process::MacImage::verified(
                     path.into(),
                     vec![path.into(), "--resume".into(), "sess".into()],
                 ))
@@ -196,6 +196,7 @@ impl CommandRunner for TerminalFixture {
     fn run(&self, program: &str, args: &[String]) -> io::Result<Output> {
         use std::os::unix::process::ExitStatusExt;
         let result = match program {
+            "/bin/ps" => "42 1 42 42 mock S+ /bin/bash",
             "ps" => {
                 if args.last().unwrap() == "17" {
                     "1"
@@ -241,6 +242,8 @@ fn terminal_transport() {
             runner: Box::new(TerminalFixture(ok)),
         };
         assert_eq!(t.list().is_ok(), ok);
+        let round = Round::default();
+        assert_eq!(t.scan(&round).is_ok(), ok);
         assert_eq!(t.capture("%1").is_ok(), ok);
         assert_eq!(t.send_command("%1", "resume").is_ok(), ok);
         assert_eq!(t.deliver("%1", "/dev/mock", "/exit", true).is_ok(), ok);
@@ -249,6 +252,8 @@ fn terminal_transport() {
             runner: Box::new(TerminalFixture(ok)),
         };
         assert_eq!(i.kind(), HostKind::Iterm2);
+        #[cfg(target_os = "macos")]
+        assert_eq!(i.scan(&round).is_ok(), ok);
         if !ok {
             assert!(i.list().is_err());
         }
@@ -266,7 +271,7 @@ fn node_wrappers() {
     let mut row = process::mac_table(
         "1 0 1 1 mock S",
         "mock",
-        |_| Some(("/bin/node".into(), vec![])),
+        |_| Some(process::MacImage::verified("/bin/node".into(), vec![])),
         &Runner,
     )
     .pop()
@@ -355,6 +360,9 @@ fn process_failures_are_closed() {
         }
     }
     assert!(process::inspect_mac("mock", &Failed, |_| panic!()).is_err());
+    assert!(Round::default()
+        .mac_inventory(HostKind::Tmux, "", &Failed, |_| panic!())
+        .is_err());
     assert!(process::read_image(|_, _| None).is_none());
     assert!(process::read_image(|_, path| {
         path[0] = 255;
@@ -368,7 +376,7 @@ fn cask_target_binary() {
         "10 1 10 10 mock S",
         "mock",
         |_| {
-            Some((
+            Some(process::MacImage::verified(
                 "/opt/homebrew/Caskroom/codex/1.9.0/codex-aarch64-apple-darwin".into(),
                 vec!["codex".into()],
             ))
@@ -446,4 +454,166 @@ fn claude_pid_record_requires_same_process_birth_and_directory() {
         process::claude_session(root, 44, Some("/work"), birth),
         Missing
     );
+}
+
+#[test]
+fn batch_query_scales_by_round_not_panes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Batch {
+        ps: AtomicUsize,
+        details: AtomicUsize,
+    }
+    impl CommandRunner for Batch {
+        fn run(&self, p: &str, args: &[String]) -> io::Result<Output> {
+            use std::os::unix::process::ExitStatusExt;
+            let mut text = String::new();
+            match p {
+                "/bin/ps" => {
+                    self.ps.fetch_add(1, Ordering::SeqCst);
+                    for i in 100..135 {
+                        let name = if i < 121 { "codex" } else { "bash" };
+                        text += &format!(
+                            "{i} 1 {i} {i} tty{i} S+ /bin/{name}\n{} {i} 1 {i} tty{i} S\n",
+                            i + 100
+                        )
+                    }
+                }
+                "/usr/sbin/lsof" => {
+                    self.details.fetch_add(1, Ordering::SeqCst);
+                    let ids = &args[args.iter().position(|a| a == "-p").unwrap() + 1];
+                    assert_eq!(ids.split(',').count(), 21);
+                    for id in ids.split(',') {
+                        assert!(id.parse::<u32>().unwrap() < 121);
+                        text += &format!("p{id}\0\nfcwd\0n/work{id}\0\n")
+                    }
+                }
+                _ => panic!(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: text.into_bytes(),
+                stderr: vec![],
+            })
+        }
+    }
+    let runner = Batch {
+        ps: 0.into(),
+        details: 0.into(),
+    };
+    let lines = (100..135)
+        .map(|i| format!("%{i}\t/dev/tty{i}\t{i}\tfixture:0.{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let round = Round::default();
+    let start = std::time::Instant::now();
+    let rows = round
+        .mac_inventory(HostKind::Tmux, &lines, &runner, |pid| {
+            assert!(pid < 121);
+            let name = "codex";
+            Some(process::MacImage::verified(
+                format!("/bin/{name}"),
+                vec![name.into()],
+            ))
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 21);
+    assert_eq!(rows[0].location.as_deref(), Some("fixture:0.100"));
+    assert_eq!(rows[0].cwd.as_deref(), Some("/work100"));
+    assert!(round
+        .mac_inventory(HostKind::Iterm2, "x\t/dev/tty134\t0", &runner, |_| None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(runner.ps.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.details.load(Ordering::SeqCst), 1);
+    eprintln!("synthetic 35 panes/21 targets: {:?}", start.elapsed());
+}
+
+#[test]
+fn mac_missing_image_stays_visible_without_executable() {
+    let raw = b"/opt/Caskroom/codex/1.2.3/codex-aarch64-apple-darwin\0\0codex\0resume\0fixture\0";
+    let ps="100 1 100 101 mock1 S /bin/zsh\n101 100 101 101 mock1 S+ ??\n102 1 102 102 mock2 S+ /bin/agy (deleted)\n103 1 103 103 mock3 S+ codex-helper\n104 1 104 105 mock4 S claude\n105 1 105 105 mock4 S+ /bin/bash\n106 1 106 106 mock5 S+ (claude)\n107 1 107 107 mock6 S+ /bin/codex";
+    let rows = process::mac_rows(
+        ps,
+        &(1..=6)
+            .map(|n| format!("/dev/mock{n}"))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str)
+            .collect(),
+        |pid| {
+            if pid == 107 {
+                return Some(process::MacImage::verified(
+                    "/bin/bash".into(),
+                    vec!["bash".into()],
+                ));
+            }
+            if pid != 101 {
+                return None;
+            }
+            process::read_image(|bytes, _| {
+                bytes[..4].copy_from_slice(&3i32.to_ne_bytes());
+                bytes[4..4 + raw.len()].copy_from_slice(raw);
+                Some(4 + raw.len())
+            })
+        },
+        &Runner,
+        false,
+    );
+    let panes="%1\t/dev/mock1\t100\n%2\t/dev/mock2\t102\n%3\t/dev/mock3\t103\n%4\t/dev/mock4\t104\n%5\t/dev/mock5\t106\n%6\t/dev/mock6\t107";
+    let caller = CallerContext::with_pids(Default::default());
+    let table = Table(rows);
+    for host in [HostKind::Tmux, HostKind::Iterm2] {
+        let got = inventory(host, panes, &table, &caller).unwrap();
+        assert_eq!(
+            got.iter().map(|d| d.tool).collect::<Vec<_>>(),
+            [ToolKind::Codex, ToolKind::Agy, ToolKind::Claude]
+        );
+        assert!(got
+            .iter()
+            .all(|d| d.exe_path.is_none() && d.loaded_version.is_none()));
+        assert_eq!(got[0].argv, ["codex", "resume", "fixture"]);
+        assert!(got[1].argv.is_empty());
+    }
+}
+
+#[test]
+fn mixed_mac_inventory_lists_all_foreground_tools() {
+    let mut ps = String::new();
+    let mut panes = String::new();
+    let mut devices = vec![];
+    for n in 0..31 {
+        let root = 1000 + n;
+        let pid = 2000 + n;
+        let name = if n % 2 == 0 { "codex" } else { "agy" };
+        ps+=&format!("{root} 1 {root} {pid} fake{n} S /bin/zsh\n{pid} {root} {pid} {pid} fake{n} S+ {name}\n");
+        panes += &format!("%{n}\t/dev/fake{n}\t{root}\twork:0.{n}\n");
+        devices.push(format!("/dev/fake{n}"));
+    }
+    let ttys = devices.iter().map(String::as_str).collect();
+    let rows = process::mac_rows(
+        &ps,
+        &ttys,
+        |pid| {
+            assert!(pid >= 2000);
+            let name = if pid % 2 == 0 { "codex" } else { "agy" };
+            (pid < 2010)
+                .then(|| process::MacImage::verified(format!("/bin/{name}"), vec![name.into()]))
+        },
+        &Runner,
+        false,
+    );
+    let all = inventory(
+        HostKind::Tmux,
+        &panes,
+        &Table(rows),
+        &CallerContext::with_pids(Default::default()),
+    )
+    .unwrap();
+    assert_eq!(all.len(), 31);
+    assert_eq!(all.iter().filter(|d| d.exe_path.is_none()).count(), 21);
+    let fresh = process::mac_table(&ps, "fake20", |_| None, &Runner);
+    assert!(fresh
+        .iter()
+        .all(|p| p.exe.is_none() && p.tool_hint.is_none()));
 }

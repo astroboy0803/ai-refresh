@@ -83,6 +83,10 @@
 | `target_tools` | `Vec<ToolKind>` | 必要 | 空陣列視為全部工具 | 指定處理之目標工具清單 |
 | `wait_timeout` | `u64` | 必要 | 引擎上限 `3600` 秒 | `--wait` 最長等待秒數 |
 | `protect_pane` | `Option<String>` | 選填 | 格式 `%NUMBER` | 明確指定排除之 `tmux` AI pane；供脫離終端機呼叫無法自動辨識呼叫者時使用 |
+| `reload` | `bool` | 選填（預設 `false`） | 與 `Status` 互斥 | 主動同版原位重啟續接模式，不執行任何工具升級（支援 `DryRun`、`Refresh`、`RefreshWait`） |
+| `status_timeout` | `Option<u64>` | 選填（`Status` 預設 `30` 秒） | 正整數 | `--status` 總盤點逾時秒數；逾時保留部分結果並跳過未確認節點 |
+
+> **JSON 向後相容原則（v0.2.0）**：`RefreshReport`（`schema_version: 1`）既有欄位名稱、型別與語意維持不變；若新增展示位置（如 `tmux` `session:window.pane`）或耗時等欄位，須採向後相容之選填／附加欄位，不得破壞既有消費端解析。
 
 ## 行為規格
 

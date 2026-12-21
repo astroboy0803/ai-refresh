@@ -45,24 +45,42 @@ pub(super) fn mac_args(raw: &[u8]) -> Option<Vec<String>> {
         .0;
     arguments(&args[..=end])
 }
+#[cfg(any(test, target_os = "macos"))]
+pub(super) struct MacImage {
+    path: String,
+    argv: Vec<String>,
+    verified: bool,
+}
+#[cfg(any(test, target_os = "macos"))]
+impl MacImage {
+    pub(super) fn verified(path: String, argv: Vec<String>) -> Self {
+        Self {
+            path,
+            argv,
+            verified: true,
+        }
+    }
+}
 #[cfg(target_os = "macos")]
-pub(super) fn mac_image(pid: u32) -> Option<(String, Vec<String>)> {
+pub(super) fn mac_image(pid: u32) -> Option<MacImage> {
     read_image(|raw, path| {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
         let mut size = raw.len();
         // sysctl receives the capacity of raw and returns its initialized length.
         unsafe {
-            if libc::sysctl(
+            let args_ok = libc::sysctl(
                 mib.as_mut_ptr(),
                 3,
                 raw.as_mut_ptr().cast(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
-            ) != 0
-                || libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) <= 0
-            {
-                return None;
+            ) == 0;
+            if libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) <= 0 {
+                path.fill(0);
+            }
+            if !args_ok {
+                size = 0;
             }
         }
         Some(size)
@@ -71,29 +89,61 @@ pub(super) fn mac_image(pid: u32) -> Option<(String, Vec<String>)> {
 #[cfg(any(test, target_os = "macos"))]
 pub(super) fn read_image(
     read: impl FnOnce(&mut [u8], &mut [u8]) -> Option<usize>,
-) -> Option<(String, Vec<String>)> {
+) -> Option<MacImage> {
     let mut raw = vec![0u8; 1024 * 1024];
     let mut path = [0u8; 4096];
     let size = read(&mut raw, &mut path)?;
-    Some((
-        std::str::from_utf8(path.split(|b| *b == 0).next()?)
-            .ok()?
-            .into(),
-        mac_args(raw.get(..size)?)?,
-    ))
+    let raw = raw.get(..size)?;
+    let argv = mac_args(raw);
+    let live = std::str::from_utf8(path.split(|b| *b == 0).next()?)
+        .ok()
+        .filter(|p| p.starts_with('/'));
+    if let (Some(path), Some(args)) = (live, argv.as_ref()) {
+        return Some(MacImage::verified(path.into(), args.clone()));
+    }
+    // The original exec path may outlive an unlinked image. Never expose it as a live executable.
+    let path = live.or_else(|| {
+        let original = raw.get(4..)?;
+        let original = &original[..original.iter().position(|b| *b == 0)?];
+        std::str::from_utf8(original)
+            .ok()
+            .filter(|p| p.starts_with('/'))
+    })?;
+    Some(MacImage {
+        path: path.into(),
+        argv: argv.unwrap_or_default(),
+        verified: false,
+    })
 }
 #[cfg(any(test, target_os = "macos"))]
 pub(super) fn mac_table(
     text: &str,
     tty: &str,
-    image: impl Fn(u32) -> Option<(String, Vec<String>)>,
+    image: impl Fn(u32) -> Option<MacImage>,
     runner: &dyn CommandRunner,
+) -> Vec<ProcessInfo> {
+    let tty = format!("/dev/{}", tty.trim_start_matches("/dev/"));
+    mac_rows(
+        text,
+        &[tty.as_str()].into_iter().collect(),
+        image,
+        runner,
+        true,
+    )
+}
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn mac_rows(
+    text: &str,
+    ttys: &std::collections::HashSet<&str>,
+    image: impl Fn(u32) -> Option<MacImage>,
+    runner: &dyn CommandRunner,
+    fresh: bool,
 ) -> Vec<ProcessInfo> {
     let mut out = vec![];
     let mut pairs = vec![];
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let [pid, parent, group, fg, dev, state] = fields.as_slice() else {
+        let [pid, parent, group, fg, dev, state, command @ ..] = fields.as_slice() else {
             continue;
         };
         if state.starts_with('Z') {
@@ -103,72 +153,126 @@ pub(super) fn mac_table(
             continue;
         };
         pairs.push((pid, ppid));
-        if dev.trim_start_matches("/dev/") != tty.trim_start_matches("/dev/") {
+        let tty = format!("/dev/{}", dev.trim_start_matches("/dev/"));
+        if !ttys.contains(tty.as_str()) {
             continue;
         }
-        let (exe, argv) = image(pid).unwrap_or_default();
-        let files = runner
-            .run(
-                "/usr/sbin/lsof",
-                &[
-                    "-a".into(),
-                    "-nP".into(),
-                    "-p".into(),
-                    pid.to_string(),
-                    "-F0fn".into(),
-                ],
-            )
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let records = files.split("\0\n");
-        let cwd = records
-            .clone()
-            .find(|r| r.starts_with("fcwd\0"))
-            .and_then(|r| {
-                r.split('\0')
-                    .find_map(|x| x.strip_prefix('n').filter(|s| s.starts_with('/')))
-            })
-            .map(String::from);
-        let paths = records
-            .filter(|r| {
-                r.strip_prefix('f')
-                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-            })
-            .filter_map(|r| r.split('\0').find_map(|x| x.strip_prefix('n')));
-        let binding = std::env::var_os("HOME")
-            .map(|home| {
-                if is_claude(&exe) {
-                    return claude_session(
-                        std::path::Path::new(&home),
-                        pid,
-                        cwd.as_deref(),
-                        mac_start(pid),
-                    );
-                }
-                pid_binding(
-                    std::path::Path::new(&home),
-                    exe.rsplit('/').next().unwrap_or_default(),
-                    paths,
-                )
-            })
-            .unwrap_or_default();
-        out.push(ProcessInfo {
-            binding,
+        let foreground = group == fg && fg.parse::<u32>().is_ok_and(|g| g > 0);
+        let comm = command.join(" ");
+        let comm = comm.strip_suffix(" (deleted)").unwrap_or(&comm);
+        let comm = comm
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(comm);
+        let name = comm.rsplit('/').next().filter(|s| !s.is_empty());
+        let candidate = name.is_none_or(|n| {
+            n.starts_with("codex")
+                || matches!(n, "node" | "claude" | "agy" | "tmux" | "?" | "??" | "-")
+                || n.starts_with(|c: char| c.is_ascii_digit())
+        });
+        let probe = if fresh || foreground && candidate {
+            image(pid)
+        } else {
+            None
+        };
+        let verified = probe.as_ref().is_some_and(|m| m.verified);
+        let (exe, argv) = probe
+            .map(|m| (m.path, m.argv))
+            .unwrap_or_else(|| (comm.to_string(), vec![]));
+        let mut row = ProcessInfo {
+            tool_hint: None,
+            binding: PidBinding::Missing,
             pid,
             ppid,
-            foreground: group == fg && fg.parse::<u32>().is_ok_and(|g| g > 0),
-            tty: tty.into(),
+            foreground,
+            tty,
             argv,
-            cwd,
+            cwd: None,
             loaded_version: version(&exe),
             exe: Some(exe),
             exe_deleted: false,
             active_children: vec![],
-        });
+        };
+        if !verified {
+            if foreground && !fresh {
+                row.tool_hint = tool_name(&row).or_else(|| match name? {
+                    "codex-aarch64-apple-darwin" | "codex-x86_64-apple-darwin" => {
+                        Some(ToolKind::Codex)
+                    }
+                    n => n.parse().ok(),
+                });
+            }
+            row.exe = (name == Some("tmux")).then(|| "tmux".into());
+            row.loaded_version = None;
+        }
+        out.push(row);
+    }
+    let ids = out
+        .iter()
+        .filter(|p| p.foreground && tool_name(p).is_some())
+        .map(|p| p.pid.to_string())
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        if let Ok(o) = runner.run(
+            "/usr/sbin/lsof",
+            &["-nP".into(), "-p".into(), ids.join(","), "-F0fn".into()],
+        ) {
+            if o.status.success() {
+                let files = String::from_utf8_lossy(&o.stdout);
+                for chunk in files.split("\0\np") {
+                    let Some((key, data)) = chunk.split_once("\0\n") else {
+                        continue;
+                    };
+                    let Ok(pid) = key.trim_start_matches('p').parse::<u32>() else {
+                        continue;
+                    };
+                    if let Some(row) = out.iter_mut().find(|p| p.pid == pid) {
+                        fill_files(row, data)
+                    }
+                }
+            }
+        }
     }
     children(out, pairs)
+}
+#[cfg(any(test, target_os = "macos"))]
+fn fill_files(row: &mut ProcessInfo, files: &str) {
+    let pid = row.pid;
+    let exe = row.exe.as_deref().unwrap_or_default();
+    let records = files.split("\0\n");
+    let cwd = records
+        .clone()
+        .find(|r| r.starts_with("fcwd\0"))
+        .and_then(|r| {
+            r.split('\0')
+                .find_map(|x| x.strip_prefix('n').filter(|s| s.starts_with('/')))
+        })
+        .map(String::from);
+    let paths = records
+        .filter(|r| {
+            r.strip_prefix('f')
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .filter_map(|r| r.split('\0').find_map(|x| x.strip_prefix('n')));
+    let binding = std::env::var_os("HOME")
+        .map(|home| {
+            if is_claude(exe) {
+                return claude_session(
+                    std::path::Path::new(&home),
+                    pid,
+                    cwd.as_deref(),
+                    mac_start(pid),
+                );
+            }
+            pid_binding(
+                std::path::Path::new(&home),
+                exe.rsplit('/').next().unwrap_or_default(),
+                paths,
+            )
+        })
+        .unwrap_or_default();
+    row.binding = binding;
+    row.cwd = cwd;
 }
 impl ProcInspector {
     pub fn system() -> Self {
@@ -240,6 +344,7 @@ impl ProcInspector {
                 PidBinding::Missing
             };
             out.push(ProcessInfo {
+                tool_hint: None,
                 binding,
                 pid,
                 ppid,
@@ -297,7 +402,7 @@ impl ProcessInspector for ProcInspector {
 pub(super) fn inspect_mac(
     tty: &str,
     runner: &dyn CommandRunner,
-    image: impl Fn(u32) -> Option<(String, Vec<String>)>,
+    image: impl Fn(u32) -> Option<MacImage>,
 ) -> io::Result<Vec<ProcessInfo>> {
     let o = runner.run(
         "/bin/ps",

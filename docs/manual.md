@@ -2,7 +2,7 @@
 
 本手冊說明 `ai-refresh` 的日常操作流程、安全檢查、現行實作限制與失敗復原步驟。公開介面與完整規格請見 [specs/cli/spec.md](../specs/cli/spec.md) 與 [specs/engine/spec.md](../specs/engine/spec.md)。
 
-> **重要提醒（已完成 54 離線測試、隔離終端實測與 `codex`/`agy` 真實兩輪續接；`claude` 真實重啟未驗、無真實升級、未跑 Linux 或遠端 CI）**：本工具已完成 54 通過／0 失敗／2 ignored、隔離 `tmux` 顯式實測通過（含 `Claude` 內建 `/restart` 替身）、12/12 正式檔逐檔 ≥ 90% 覆蓋率門檻（最低 91.74%）、`rustfmt` 與 release build 通過，並完成最終 Release 唯讀實機盤點（21 實例，ID 18/21，閒置 15／忙碌 2／待授權 1／未知 3，`caller=1`）與 `codex`/`agy` 兩輪真實隨機碼明確 ID 續接驗收。惟真實 `claude` TUI 信任後退出且 `-p` 遇本機路由 `ECONNREFUSED` 未驗證真實重啟，**尚未執行真實套件升級，亦未於 Linux 實機或遠端 CI 驗證**；正式操作前請先以 `--status` 與 `--dry-run` 確認盤點結果。
+> **重要提醒（`v0.2.0` 發行版已定稿；本次未執行真實重啟及更新、未跑 Linux 或遠端 CI）**：本機已完成 65 通過／0 失敗／2 忽略、13/13 正式檔逐檔 ≥ 90% 覆蓋率門檻（最低 **91.16%**）、`rustfmt` 與 release build（`0.2.0`）通過。macOS 唯讀盤點實測：原 shell 舊版 **24.794 秒／12 列**改善至新版 **1.030 秒／32 列**；另次 JSON 實測 **6.024 秒**（30 個 `tmux` 前景逐項吻合 + 2 個直連實例，其中 21/32 項身分無法完整確認僅供盤點不可重啟；樣本不同不可保證固定秒數）。透過 Homebrew 安裝者可執行 `brew update && brew upgrade ai-refresh`（維持原始碼編譯）升級至 `0.2.0`。正式操作前請先以 `--status` 與 `--dry-run` 確認盤點結果。
 
 ## 1. 前置條件與環境權限
 
@@ -20,8 +20,16 @@
 
 ```bash
 ai-refresh --status
+ai-refresh --status --timeout 30 --verbose
+ai-refresh --status --quiet
 ai-refresh codex --status --format json
 ```
+
+> **`v0.2.0` 互動進度、窄窗、逾時與補列說明**：
+> - **互動進度**：互動文字模式（`--format text`、`stderr` 為 TTY 且未帶 `--quiet`）會立即於 `stderr` 顯示階段與經過秒數、阻塞時每秒刷新（窄終端避免換行殘留）、結束前清除；`--format json` 與 `--quiet` 絕不輸出進度列。
+> - **預設繁中表格與窄窗**：預設以台灣繁體中文表格顯示 `tmux session:window.pane`、實際／安裝版本、狀態、摘要與耗時；窄窗下若工具提示列或 footer 折行／截斷，保守判為 `Unknown` 不誤觸重啟。
+> - **總盤點逾時**：`--status --timeout` 預設 `30` 秒，逾時時保留已完成確認的部分結果並於 `warnings` 說明，未完成確認之節點一律安全跳過。
+> - **macOS 舊執行檔已被替換之未確認候選**：當 macOS 上舊執行檔已被替換致實體路徑失效時，盤點會由可信前景行程與 TTY 資料補列為未確認候選（避免 `--status` 漏列），但**絕不允許僅憑行程名稱或 `pane_current_command` 執行重啟**（於 `--dry-run`／正式模式一律保守略過）。
 
 重點檢查項目：
 1. 執行 `ai-refresh` 自身的終端機是否已標記 `Skipped(Caller)`。
@@ -35,6 +43,7 @@ ai-refresh codex --status --format json
 ```bash
 ai-refresh --dry-run
 ai-refresh --dry-run --protect-pane %3
+ai-refresh --dry-run --reload
 ```
 
 `--dry-run` 不取鎖、不執行任何工具升級、不送出任何按鍵，僅顯示預計處置（`WouldRestart` 或具體略過原因）。
@@ -54,7 +63,13 @@ ai-refresh codex --wait --wait-timeout 600
 # 若無法自動定位呼叫者（如由脫離終端機的代理呼叫），須明確指定受保護之 tmux AI pane
 ai-refresh --protect-pane %3
 ai-refresh codex --protect-pane %3 --wait --wait-timeout 600
+
+# v0.2.0：主動同版原位重啟續接（不執行升級；完整保留呼叫者、明確 ID、草稿、忙碌與二次複核保護）
+ai-refresh --reload
+ai-refresh codex --reload --wait --wait-timeout 300
 ```
+
+> **`--reload` 限制提醒**：`--reload` 僅安全原位重啟同版實例並續接原明確對話，不執行任何工具或套件升級；**無法保證帳號切換成功，亦絕不自動跨帳號送出測試提示**。
 
 ## 3. 安全行為與常見略過原因說明
 
@@ -98,6 +113,8 @@ ai-refresh codex --protect-pane %3 --wait --wait-timeout 600
 - **隔離 `iTerm2` 曾出現偶發安全跳過**：實測隔離 `iTerm2` 原位重啟時曾發生一次安全跳過（未破壞任何狀態）後重跑通過，具體原因尚未重現。
 - **脫離終端機呼叫無法自動辨識自身（`caller=0`）**：當 `ai-refresh` 由脫離終端機的代理或背景程序執行時，PID 祖先鏈、`$TMUX_PANE`、`$ITERM_SESSION_ID` 與控制終端機 TTY 皆可能無法對應任何受管實例。此時 `--status`／`--dry-run` 會於 `warnings` 提示 `caller unresolved; specify --protect-pane %NUMBER`，正式更新（預設與 `--wait`）會主動拒絕執行並回傳結束碼 `1`；須以 `--protect-pane %NUMBER` 明確指定盤點結果中唯一存在的 `tmux` AI pane（若格式非 `%NUMBER` 回傳結束碼 `2`，若找不到或模糊回傳結束碼 `1`）。
 - **授權關鍵字保守判定（Fail-Closed）**：狀態判定已將設定與既有核准詞（如 `auto-approve`、`approved`、`--approve-for-me`）降級歸類為 `Unknown` 而非 `AwaitingApproval`；但若可見終端機畫面歷史輸出仍包含其他授權／確認相關關鍵字，仍會保守歸類為 `AwaitingApproval` 且絕不等待或重啟，不應將其直接等同於實際待人工授權數。
+- **macOS 舊執行檔已被替換的未確認候選**：升級或覆寫後仍在執行舊檔的行程，若實體路徑已無法查證，v0.2.0 會於盤點階段由可信前景行程與 TTY 資料補列顯示，但基於安全硬規則絕不憑名稱放行自動重啟（須人工確認或重啟）。
+- **窄窗畫面保守降級**：終端機過窄導致提示列或 footer 折行／截斷時，狀態分類會保守降級為 `Unknown` 且零送鍵。
 - **未帶明確對話 ID 啟動的實例**：直接輸入 `codex`/`claude`/`agy` 開啟的新對話因 `argv` 無明確 ID，一律被安全略過。
 - **嚴格白名單參數限制**：含 `--settings`、`--mcp-config`、`--setting-sources` 或其他未列入白名單參數之實例一律拒絕重啟，以防遺失特殊組態。
 - **安裝來源白名單限制**：僅允許標準 Homebrew Cask（`codex`、`claude-code`、`claude-code@latest`）與獨立執行檔自動更新；`/Cellar/`、`/node_modules/`、`/snap/`、`/nix/store/` 與未知 cask 名稱一律拒絕自動更新。

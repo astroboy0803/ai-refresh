@@ -31,6 +31,7 @@ fn report_counts_and_json_contract() {
         InstanceAction::FailedVerification,
     ] {
         r.instances.push(InstanceOutcome {
+            location: None,
             id_source: None,
             host: HostKind::Tmux,
             target_id: "%1".into(),

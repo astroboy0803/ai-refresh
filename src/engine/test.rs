@@ -14,6 +14,7 @@ impl TerminalHost for FakeHost {
     }
     fn list(&self) -> io::Result<Vec<DiscoveredInstance>> {
         Ok(vec![DiscoveredInstance {
+            location: Some("fixture:1.2".into()),
             binding: Default::default(),
             tty: "/dev/pts/1".into(),
             loaded_version: None,
@@ -50,7 +51,10 @@ impl UpdateExecutor for FakeUpdater {
     fn requires_caller(&self) -> bool {
         false
     }
-    fn installed(&self, _: ToolKind) -> io::Result<(String, String)> {
+    fn installed(&self, tool: ToolKind) -> io::Result<(String, String)> {
+        if tool == ToolKind::Agy {
+            thread::sleep(Duration::from_millis(1800));
+        }
         let v = *self.version.lock().unwrap();
         Ok((format!("0.{v}"), format!("/fake/codex-{v}")))
     }
@@ -69,6 +73,7 @@ struct FakeProc {
 impl ProcessInspector for FakeProc {
     fn inspect_tty(&self, _: &str) -> io::Result<Vec<ProcessInfo>> {
         Ok(vec![ProcessInfo {
+            tool_hint: None,
             binding: Default::default(),
             foreground: true,
             pid: 10,
@@ -113,7 +118,7 @@ impl Drop for IsolatedLock {
     }
 }
 fn isolate_lock() -> IsolatedLock {
-    let guard = LOCK_ENV.lock().unwrap();
+    let guard = LOCK_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("AI_REFRESH_LOCK");
     std::env::set_var("AI_REFRESH_LOCK", dir.path().join("lock"));
@@ -129,6 +134,8 @@ fn restart_is_refused_without_proven_shell_ownership() {
     let events = Arc::new(Mutex::new(vec![]));
     let report = RefreshEngine::with_dependencies(
         RefreshRequest {
+            reload: false,
+            status_timeout: None,
             mode: RunMode::Refresh,
             target_tools: vec![ToolKind::Codex],
             protect_pane: None,
@@ -162,6 +169,8 @@ fn unsafe_states_never_update_or_send_terminal_input() {
         let events = Arc::new(Mutex::new(vec![]));
         let _ = RefreshEngine::with_dependencies(
             RefreshRequest {
+                reload: false,
+                status_timeout: None,
                 mode: RunMode::Refresh,
                 target_tools: vec![ToolKind::Codex],
                 protect_pane: None,
@@ -202,6 +211,7 @@ impl Mock {
         let shell =
             stage == 1 || stage == 2 && matches!(w.case, "recover" | "missing" | "rollback-fail");
         let mut parent = ProcessInfo {
+            tool_hint: None,
             binding: Default::default(),
             pid: 9,
             ppid: 1,
@@ -243,6 +253,10 @@ impl Mock {
             }
             .into(),
         );
+        if stage == 2 && w.case.starts_with("reload") {
+            ai.exe = Some("/old/codex".into());
+            ai.loaded_version = Some("1.0.0".into());
+        }
         if w.case.starts_with("cask") {
             let prefix = if stage == 0 && w.case == "cask-other" {
                 "/usr/local"
@@ -348,6 +362,7 @@ impl TerminalHost for Mock {
         if let Some(p) = self.rows().get(1) {
             let w = self.0.lock().unwrap();
             result.push(DiscoveredInstance {
+                location: Some("fixture:1.2".into()),
                 binding: p.binding.clone(),
                 host: self.kind(),
                 target_id: "%3".into(),
@@ -360,11 +375,17 @@ impl TerminalHost for Mock {
                 tty: p.tty.clone(),
                 argv: p.argv.clone(),
                 cwd: p.cwd.clone(),
-                exe_path: p.exe.clone(),
+                exe_path: if w.case.starts_with("hint") {
+                    None
+                } else {
+                    p.exe.clone()
+                },
                 loaded_version: p.loaded_version.clone(),
                 has_children: !p.active_children.is_empty(),
                 exe_deleted: p.exe_deleted,
-                caller: w.updated && w.case == "caller",
+                caller: w.case == "hint-caller"
+                    || w.case == "reload-caller"
+                    || w.updated && w.case == "caller",
                 screen: String::new(),
             })
         }
@@ -373,6 +394,12 @@ impl TerminalHost for Mock {
     fn capture(&self, _: &str) -> io::Result<String> {
         let mut w = self.0.lock().unwrap();
         w.reads += 1;
+        if w.case == "reload-busy" {
+            return Ok("working".into());
+        }
+        if w.case == "reload-late" && w.reads >= 3 {
+            return Ok("› draft".into());
+        }
         if w.case.starts_with("claude") {
             return Ok(match w.case {
                 "claude-prose" => "/restart to apply\n❯",
@@ -385,7 +412,7 @@ impl TerminalHost for Mock {
             .into());
         }
         Ok(
-            if w.case == "wait" && w.reads <= 2 || w.case == "wait-timeout" {
+            if matches!(w.case,"wait"|"reload-wait") && w.reads <= 2 || w.case == "wait-timeout" {
                 "working"
             } else if w.stage == 1 {
                 "$"
@@ -440,7 +467,7 @@ impl TerminalHost for Mock {
 }
 impl UpdateExecutor for Mock {
     fn requires_caller(&self) -> bool {
-        self.0.lock().unwrap().case == "detached"
+        matches!(self.0.lock().unwrap().case, "detached" | "hint-caller")
     }
     fn stable(&self, _: ToolKind, _: &str) -> io::Result<String> {
         Ok("/bin/codex".into())
@@ -497,6 +524,8 @@ fn run_case(case: &'static str) -> (InstanceOutcome, Vec<String>) {
     })));
     let mut r = RefreshEngine::with_dependencies(
         RefreshRequest {
+            reload: false,
+            status_timeout: None,
             mode: if case.starts_with("wait") {
                 RunMode::RefreshWait
             } else {
@@ -666,6 +695,8 @@ fn two_panes_share_one_update() {
     let b = Mock(Default::default());
     let r = RefreshEngine::with_dependencies(
         RefreshRequest {
+            reload: false,
+            status_timeout: None,
             mode: RunMode::Refresh,
             target_tools: vec![ToolKind::Codex],
             protect_pane: None,
@@ -831,7 +862,7 @@ fn text_and_errors() {
         &mut vec![],
     );
     assert_eq!(code, 12);
-    assert!(String::from_utf8(out).unwrap().contains("recovery:"));
+    assert!(String::from_utf8(out).unwrap().contains("手動復原"));
     for (arg, err, code) in [
         ("unknown", EngineError::HostFatal("".into()), 2),
         ("agy", EngineError::HostFatal("fixture".into()), 1),
@@ -854,6 +885,8 @@ fn lock_before_discovery() {
     let path = PathBuf::from(std::env::var_os("AI_REFRESH_LOCK").unwrap());
     let _held = FileLock::try_acquire(&path).unwrap();
     let req = || RefreshRequest {
+        reload: false,
+        status_timeout: None,
         mode: RunMode::Refresh,
         target_tools: vec![],
         protect_pane: None,
@@ -912,6 +945,8 @@ fn detached_caller_requires_valid_protection() {
         (vec![], 1),
         (vec!["--dry-run"], 0),
         (vec!["--wait"], 1),
+        (vec!["--reload"], 1),
+        (vec!["--reload", "--protect-pane", "%3"], 0),
     ] {
         let mock = Mock(Arc::new(Mutex::new(World {
             case: "detached",
@@ -943,9 +978,9 @@ fn detached_caller_requires_valid_protection() {
             assert!(String::from_utf8(out)
                 .unwrap()
                 .contains(if args.contains(&"%3") {
-                    "Skipped(Caller)"
+                    "保護呼叫者"
                 } else {
-                    "caller unresolved"
+                    "無法辨識呼叫者"
                 }));
         }
     }
@@ -992,7 +1027,12 @@ fn claude_native_is_single_shot() {
             },
             "{case}"
         );
-        assert!(o.manual_recovery_command.is_none());
+        if o.action == FailedVerification {
+            let cmd = o.manual_recovery_command.as_deref().unwrap();
+            assert!(cmd.starts_with("cd -- '/work' && ") && cmd.ends_with("--resume 'sess'"));
+        } else {
+            assert!(o.manual_recovery_command.is_none());
+        }
     }
     for case in ["claude-prose", "claude-old", "claude-gone"] {
         let (o, e) = run_case(case);
@@ -1045,4 +1085,252 @@ fn native_install_requires_same_directory_and_version() {
     );
     d.argv.clear();
     assert!(resume_args(&d).is_none());
+}
+
+#[test]
+fn reload_never_upgrades() {
+    let _lock = isolate_lock();
+    for (case, dry, expected) in [
+        ("reload", false, RestartedVerified),
+        ("reload-wait", false, RestartedVerified),
+        ("reload", true, WouldRestart),
+        (
+            "footer-draft",
+            false,
+            Skipped(NotIdle(SessionState::Unknown)),
+        ),
+        (
+            "footer-approval",
+            false,
+            Skipped(NotIdle(SessionState::AwaitingApproval)),
+        ),
+        ("reload-busy", false, Skipped(NotIdle(SessionState::Busy))),
+        ("reload-caller", false, Skipped(Caller)),
+        ("mapped-unsafe", false, Skipped(MissingConversationId)),
+        (
+            "reload-late",
+            false,
+            Skipped(NotIdle(SessionState::Unknown)),
+        ),
+    ] {
+        let m = Mock(Arc::new(Mutex::new(World {
+            case,
+            ..Default::default()
+        })));
+        let mut out = vec![];
+        let mut err = vec![];
+        let mut args = vec!["ai-refresh", "codex", "--reload", "--format", "json"];
+        if case == "reload-wait" {
+            args.push("--wait")
+        }
+        if dry {
+            args.push("--dry-run")
+        }
+        let code = crate::cli::run_with_args(
+            args.into_iter().map(Into::into),
+            |r| {
+                RefreshEngine::with_dependencies(
+                    r,
+                    vec![Box::new(m.clone())],
+                    Box::new(m.clone()),
+                    Box::new(m.clone()),
+                    clock(),
+                )
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_ne!(code, 2);
+        let report: RefreshReport = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report.instances[0].action, expected, "{case}");
+        assert_eq!(report.tools[0].update_succeeded, None);
+        let w = m.0.lock().unwrap();
+        assert!(!w.updated);
+        if expected == RestartedVerified {
+            assert_eq!(
+                w.events,
+                ["/exit", "cd -- '/work' && '/bin/codex' resume 'sess'"]
+            );
+        } else {
+            assert!(w.events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn timed_status_retains_completed_rows_and_bounds_concurrency() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[derive(Default)]
+    struct Slow {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl TerminalHost for Slow {
+        fn kind(&self) -> HostKind {
+            HostKind::Tmux
+        }
+        fn list(&self) -> io::Result<Vec<DiscoveredInstance>> {
+            let d = FakeHost {
+                events: Default::default(),
+                screen: String::new(),
+            }
+            .list()?
+            .remove(0);
+            Ok((1..=21)
+                .map(|pid| DiscoveredInstance {
+                    pid,
+                    tool: if pid == 21 {
+                        ToolKind::Agy
+                    } else {
+                        ToolKind::Codex
+                    },
+                    target_id: format!("%{pid}"),
+                    tty: format!("/dev/mock{pid}"),
+                    ..d.clone()
+                })
+                .collect())
+        }
+        fn capture(&self, id: &str) -> io::Result<String> {
+            self.peak
+                .fetch_max(self.active.fetch_add(1, SeqCst) + 1, SeqCst);
+            thread::sleep(Duration::from_millis(if id == "%1" { 1800 } else { 20 }));
+            self.active.fetch_sub(1, SeqCst);
+            assert!(self.peak.load(SeqCst) <= 6);
+            if id == "%2" {
+                return Err(io::Error::other("fixture"));
+            }
+            Ok("›".into())
+        }
+        fn send_keys(&self, _: &str, _: &str) -> io::Result<()> {
+            panic!()
+        }
+        fn send_command(&self, _: &str, _: &str) -> io::Result<()> {
+            panic!()
+        }
+    }
+    let start = Instant::now();
+    let mut out = vec![];
+    let events = Arc::new(Mutex::new(vec![]));
+    let code = crate::cli::run_with_args(
+        [
+            "ai-refresh",
+            "--status",
+            "--timeout",
+            "1",
+            "--format",
+            "json",
+        ]
+        .map(Into::into),
+        |r| {
+            RefreshEngine::with_dependencies(
+                r,
+                vec![Box::new(Slow::default())],
+                Box::new(FakeUpdater {
+                    events: events.clone(),
+                    version: Mutex::new(1),
+                }),
+                Box::new(FakeProc {
+                    alive: Default::default(),
+                }),
+                clock(),
+            )
+        },
+        &mut out,
+        &mut vec![],
+    );
+    assert_eq!(code, 0);
+    let r: RefreshReport = serde_json::from_slice(&out).unwrap();
+    assert_eq!(r.summary.total, 21);
+    assert!(r.instances.iter().any(|i| i.pid == 21
+        && i.state == SessionState::Unknown
+        && i.action == Skipped(Unsupported)));
+    assert_eq!(r.summary.skipped, 3);
+    assert!(r.warnings.iter().any(|w| w.contains("逾時")));
+    assert_eq!(
+        r.instances
+            .iter()
+            .filter(|i| i.state == SessionState::Idle)
+            .count(),
+        18
+    );
+    assert!(events.lock().unwrap().is_empty());
+    assert!(start.elapsed() < Duration::from_millis(1600));
+}
+
+#[test]
+fn bounded_read_command() {
+    use crate::tools::{read_output, set_deadline};
+    use std::process::Command;
+    thread::spawn(|| {
+        set_deadline(Instant::now() + Duration::from_millis(300));
+        assert_eq!(
+            read_output(Command::new("/bin/echo").arg("fixture"))
+                .unwrap()
+                .stdout,
+            b"fixture\n"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                read_output(Command::new("/bin/sleep").arg("2"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn hint_only_is_never_a_write_target_or_caller_authority() {
+    let _lock = isolate_lock();
+    for flags in [
+        "--status",
+        "--dry-run --reload",
+        "--reload",
+        "--wait",
+        "",
+        "--status --format json",
+        "--reload --protect-pane %3",
+    ] {
+        let protected = flags.contains("protect");
+        let m = Mock(Arc::new(Mutex::new(World {
+            case: if protected { "hint-caller" } else { "hint" },
+            ..Default::default()
+        })));
+        let mut out = vec![];
+        let code = crate::cli::run_with_args(
+            ["ai-refresh", "codex"]
+                .into_iter()
+                .chain(flags.split_whitespace())
+                .map(Into::into),
+            |r| {
+                RefreshEngine::with_dependencies(
+                    r,
+                    vec![Box::new(m.clone())],
+                    Box::new(m.clone()),
+                    Box::new(m.clone()),
+                    clock(),
+                )
+            },
+            &mut out,
+            &mut vec![],
+        );
+        let w = m.0.lock().unwrap();
+        assert!(w.events.is_empty() && !w.updated && w.reads == 0, "{flags}");
+        if protected {
+            assert_eq!(code, 1);
+            continue;
+        }
+        if flags.contains("json") {
+            let report: RefreshReport = serde_json::from_slice(&out).unwrap();
+            let row = &report.instances[0];
+            assert_eq!(row.action, Skipped(Unsupported));
+            assert_eq!(row.state, SessionState::Unknown);
+            assert!(row.diagnostic.as_ref().unwrap().contains("不可重啟"));
+        } else {
+            assert!(String::from_utf8(out).unwrap().contains("不可重啟"))
+        }
+    }
 }

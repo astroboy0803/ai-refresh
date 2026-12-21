@@ -67,7 +67,7 @@
 
 行為規則：
 
-- 使用固定 tab 分隔格式執行 `tmux list-panes -a -F "#{pane_id}\t#{pane_tty}\t#{pane_pid}"`。
+- 使用固定 tab 分隔格式執行 `tmux list-panes -a -F "#{pane_id}\t#{pane_tty}\t#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}"`（保留 `pane_id` 作為穩定操作鍵，同時提供 `session:window.pane` 供繁中表格呈現）。
 - 擷取畫面使用 `tmux capture-pane -p -t <pane_id> -S -50`。
 - 送鍵前必須透過 `tmux display-message -p -t <pane_id> "#{pane_id}\t#{pane_tty}\t#{synchronize-panes}\t#{pane_in_mode}\t#{pane_dead}"` 驗證目標 pane 仍綁定原 TTY、未啟用 `synchronize-panes`（拒絕廣播同步 pane）、不在 copy-mode（`pane_in_mode == 0`）且未死亡（`pane_dead == 0`）。
 - 送出文字指令使用 `tmux send-keys -t <pane_id> -l -- <command> ; send-keys -t <pane_id> Enter`，並拒絕任何含控制字元之輸入。
@@ -121,12 +121,20 @@
 行為規則：
 
 - 解析同一 TTY 上的行程父子關係，辨識符合 `codex`、`claude` 或 `agy` 的目標主行程（比對執行檔基礎名稱或已知 Node／wrapper 啟動入口）。
+- **macOS 舊執行檔被替換時補列未確認候選（v0.2.0）**：
+  - 在 macOS 上，若目標工具的舊執行檔已在磁碟上被替換或移除，導致 `proc_pidpath`／執行檔實體路徑查詢失敗或標記失效，盤點階段**可從可信前景行程與 TTY 資料**（同 TTY、前景狀態、位於目標 `tmux` `pane_pid` 祖先鏈下之行程資訊與可信 `argv`／指令特徵）補列該實例為「未確認候選」，避免 `--status` 靜默漏列（例如 `pane_current_command` 為目標工具卻因舊執行檔路徑失效而未顯示）。
+  - **嚴格禁止僅靠名稱重啟**：此類未確認候選僅供盤點與診斷呈現，**絕不可僅憑行程名稱或 `pane_current_command` 放行更新或原位重啟**；交由 `engine` 驗證時因缺少可信實體執行檔／同源路徑保證，一律保守略過（`Unsupported`）且零送鍵。
 - 萃取該目標主行程的：
   - `pid`、`ppid`
   - 完整 `argv`（保留原始參數順序與空字串邊界）
   - 目前工作目錄 `cwd`（Linux 優先讀取 `/proc/<pid>/cwd`；macOS 透過 `lsof -a -d cwd -p <pid> -Fn` 取得，並以 `tmux` `pane_current_path` 作為輔助核對）
   - 執行檔實體路徑 `exe_path`（Linux 讀取 `/proc/<pid>/exe`，注意移除尾端 ` (deleted)` 標記並設定 `exe_deleted = true`；macOS 解析執行檔路徑與 symlink target）
   - 該目標主行程底下是否仍有活躍子行程（`active_child_pids`），供 `tool` 判定 `Busy`。
+- **每輪共用 `ps` 快照與按需深查（v0.2.0 效能設計）**：
+  - 同一輪盤點僅呼叫一次系統 `ps` 取得行程表快照並於該輪各 TTY 間共用，避免為每個終端機節點重複呼叫 `ps`。
+  - 僅針對匹配目標工具（`codex`、`claude`、`agy`）及必要父／子行程執行昂貴查詢（如 macOS `lsof`、`sysctl(KERN_PROCARGS2)`、`proc_pidpath`），略過無關行程的深層查詢。
+  - 並行查詢（如多 pane 畫面擷取或必要屬性查詢）須設受控並行上限，避免大量子程序併發。
+  - 正式寫入操作（`refresh`、`refresh_wait`、`--reload`）前的二次複核必須繞過盤點快取即時重新查證。
 - **未驗證平台聲明**：Linux `/proc` 解析於離線單元測試以合成 `procfs` 目錄樹驗證，實機行為待 P4 顯式驗收。
 
 輸出與副作用：
@@ -136,6 +144,7 @@
 失敗或禁止行為：
 
 - 當 `cwd` 無法確認或為空時，必須回傳 `cwd = None`，不得猜測當前目錄。
+- 禁止將僅憑行程名稱或 `pane_current_command` 補列的未確認候選視為已驗證實體執行檔而放行重啟。
 
 #### HST-04：多維呼叫者識別與排除
 
